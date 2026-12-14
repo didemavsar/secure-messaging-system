@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.log
+.venv/
+venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+server/received_files/*
+!server/received_files/.gitkeep
