@@ -1,0 +1,47 @@
+import argparse
+import logging
+from pathlib import Path
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from server.config import ServerConfig
+from server.relay_server import InsecureRelayServer
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    defaults = ServerConfig()
+    parser = argparse.ArgumentParser(description="Güvenli Haberleşme TCP Sunucusu")
+    parser.add_argument("--host", default=defaults.host, help="Dinlenecek IP adresi")
+    parser.add_argument("--port", type=int, default=defaults.port, help="Dinlenecek TCP port numarası")
+    parser.add_argument("--mode", choices=["insecure", "secure"], default=defaults.mode, help="Çalışma modu")
+    parser.add_argument("--received-dir", type=Path, default=defaults.received_dir, help="PDF kayıt klasörü")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    args = parse_args(argv)
+
+    if args.mode == "secure":
+        logging.error("Güvenli mod henüz eklenmedi. '--mode insecure' ile çalıştırın.")
+        return 2
+
+    config = ServerConfig(
+        host=args.host,
+        port=args.port,
+        mode=args.mode,
+        received_dir=args.received_dir,
+    )
+    server = InsecureRelayServer(config)
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
