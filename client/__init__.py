@@ -1,0 +1,1 @@
+"""Şifresiz metin mesajlaşma istemcisi."""
