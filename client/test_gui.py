@@ -66,13 +66,21 @@ class GuiTest(unittest.TestCase):
         self.wait_for(lambda: len(new.history["Ada"]) == 13)
         bodies = [entry[1] for entry in new.history["Ada"]]
         self.assertEqual(bodies, ["Görüşürüz"] + [f"çevrim dışı {i}" for i in range(12)])
-        self.assertEqual(new.unread["Ada"], 12)
         self.assertEqual(new.history["Ada"][0][0], "Ada")
         self.assertIn("Çevrim dışıyken", new.history["Ada"][-1][3])
-        new.people.setCurrentRow(0)
+        # Sohbet seçili değilken gelen geçmiş, son sohbeti kendiliğinden açar.
+        self.assertEqual(new.target, "Ada")
         self.wait_for(lambda: "çevrim dışı 11" in
                       [x.text() for x in new.scroll.widget().findChildren(QLabel)])
         self.assertEqual(new.unread["Ada"], 0)
+        # Gönderen de bağlantıyı kesip aynı pencereden girince sohbeti görür.
+        a.stop()
+        self.wait_for(lambda: "Ada" not in self.server.connected_client_ids())
+        a.join.click()
+        self.wait_for(lambda: a.target == "Ece" and "çevrim dışı 11" in
+                      [x.text() for x in a.scroll.widget().findChildren(QLabel)])
+        # 13 mesajdan yalnız son 10'u sunucuda kalmıştır.
+        self.assertEqual([e[1] for e in a.history["Ece"]], [f"çevrim dışı {i}" for i in range(2, 12)])
 
     def check_groups(self, mode):
         root = self.setup_clients(mode, ("Ada", "Ece", "Zeynep", "Umut"))
