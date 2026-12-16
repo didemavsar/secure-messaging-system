@@ -1,5 +1,6 @@
 import base64
 from dataclasses import dataclass, field
+import json
 import logging
 import socket
 import threading
@@ -25,6 +26,7 @@ from server.security import (
     start_server_key_exchange,
 )
 from server.storage import FileStorageManager
+from server.users import UserRegistrationError, UserRegistry
 
 
 logger = logging.getLogger("secure_messaging_server")
@@ -45,6 +47,8 @@ class RelayServer:
     def __init__(self, config: ServerConfig | None = None) -> None:
         self.config = config or ServerConfig()
         self.storage = FileStorageManager(self.config.received_dir)
+        users_path = self.config.users_file or (self.config.received_dir.parent / "users.json")
+        self.users = UserRegistry(users_path)
         self.groups = GroupManager()
         self._clients: dict[str, ClientSession] = {}
         self._clients_lock = threading.Lock()
@@ -355,6 +359,10 @@ class RelayServer:
         msg_type = header["type"]
         msg_id = header.get("msg_id")
 
+        if msg_type == MessageType.SIGN_UP:
+            self._handle_sign_up(session, header, payload)
+            return
+
         if msg_type == MessageType.REGISTER:
             requested_id = str(header.get("client_id") or header.get("sender") or "")
             try:
@@ -469,6 +477,51 @@ class RelayServer:
             "UNSUPPORTED_TYPE",
             f"Desteklenmeyen mesaj tipi: {msg_type}",
             msg_id=msg_id,
+        )
+
+    def _handle_sign_up(
+        self,
+        session: ClientSession,
+        header: dict[str, Any],
+        payload: bytes,
+    ) -> None:
+        msg_id = header.get("msg_id")
+        raw_payload = payload
+        if self.is_secure and (header.get("mode") == "SECURE" or session.aes_key is not None):
+            decoded = self._decode_incoming_payload(session, header, payload)
+            if decoded is None:
+                return
+            raw_payload = decoded
+
+        credentials: dict[str, Any] = {}
+        if raw_payload:
+            try:
+                parsed = json.loads(raw_payload.decode("utf-8"))
+                if not isinstance(parsed, dict):
+                    raise ValueError("Kayıt verisi JSON nesnesi olmalıdır.")
+                credentials = parsed
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_error(session, "INVALID_SIGNUP_PAYLOAD", str(exc), msg_id=msg_id)
+                return
+
+        username = credentials.get("username", header.get("username"))
+        password = credentials.get("password", header.get("password"))
+        try:
+            record = self.users.register_user(username, password)
+        except UserRegistrationError as exc:
+            self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+            return
+
+        logger.info("Yeni üye kaydı oluşturuldu: %s", record["username"])
+        send_frame(
+            session.sock,
+            session.send_lock,
+            make_ack(
+                MessageType.SIGN_UP,
+                msg_id=msg_id,
+                username=record["username"],
+                created_at=record["created_at"],
+            ),
         )
 
     def _handle_kex_init(self, session: ClientSession, header: dict[str, Any]) -> None:
