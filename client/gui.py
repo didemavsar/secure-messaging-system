@@ -2,9 +2,11 @@
 import sys
 import json
 from collections import defaultdict
+from datetime import datetime
 from queue import Queue, Empty
 from threading import Thread
 from time import strftime
+from uuid import uuid4
 from PySide6.QtCore import Qt, QTimer, QSize
 from PySide6.QtWidgets import (QApplication, QWidget, QStackedWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QListWidget, QListWidgetItem,
@@ -20,7 +22,7 @@ from PySide6.QtCore import QObject, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QProgressBar
 from client.pdf_cards import send_packet, Card, Cards, size_text, SENDING, DOWNLOADING
-from client.direct import RESERVED, addressed_to
+from client.direct import RESERVED, addressed_to, is_peer
 from client.connection import Connection
 from client.signup import SignUpError, sign_up_user
 from server.protocol import MessageType as M
@@ -164,6 +166,16 @@ class SignUpDialog(QDialog):
             f"'{result['username']}' için kayıt tamamlandı.",
         )
         self.accept()
+
+def history_stamp(value):
+    """Sunucunun UTC zamanını yerel saate çevir. Bugün değilse tarihi de göster."""
+    try:
+        moment = datetime.fromisoformat(value).astimezone()
+    except (TypeError, ValueError):
+        return ""
+    if moment.date() == datetime.now().date():
+        return moment.strftime("%H:%M")
+    return moment.strftime("%d.%m %H:%M")
 
 def network(host, port, user, commands, events):
     """Bağlantı ve yazma işlemlerini Qt iş parçacığından ayır."""
@@ -348,6 +360,8 @@ class Client(QStackedWidget):
         self.warning.setText("Bağlanıyor…")
         self.history, self.unread, self.drafts = defaultdict(list), defaultdict(int), {}
         self.pending, self.early = {}, {}
+        # Sunucu veritabanındaki mesaj numaraları: geçmiş ile canlı mesaj çakışmasın.
+        self.seen, self._history_id = set(), None
         self.online, self.target = set(), None
         self.server_mode, self.aes_key = "insecure", None
         self.selected_kex = self.kex_algo.currentText()
@@ -427,18 +441,20 @@ class Client(QStackedWidget):
             self.title.setText(group["group_name"])
             self.members.setText(f"Üyeler ({len(users)})")
             self.info.setText(f"Senin dışında {count} kişi çevrim içi" if count
-                              else "Diğer üyeler çevrim dışı.")
-            active = bool(count)
+                              else "Diğer üyeler çevrim dışı. Mesajlar sunucuda saklanır.")
+            online = bool(count)
         else:
-            active = self.target in self.online
+            online = self.target in self.online
             self.title.setText(self.target or "Sohbet")
-            status = "●  Çevrim içi" if active else "Çevrim dışı"
+            status = "●  Çevrim içi" if online else "Çevrim dışı · mesajlar sunucuda saklanır"
             self.info.setText(status if self.target else "Bir kişi veya grup seç.")
-        self.pdf.setEnabled(active and not group)
+        # Metin çevrim dışı alıcıya da gönderilir (sunucu saklar). PDF için alıcı bağlı olmalı.
+        active = bool(self.target)
+        self.pdf.setEnabled(online and not group)
         self.input.setEnabled(active)
         self.submit.setEnabled(active)
-        self.input.setPlaceholderText("Mesaj yaz…" if active else
-                                      "Çevrim içi üye bekleniyor…" if group else "Bir sohbet seç…")
+        self.input.setPlaceholderText("Mesaj yaz…" if online else
+                                      "Mesaj yaz… (bağlanınca iletilecek)" if active else "Bir sohbet seç…")
 
     def select(self, item, previous):
         if item:
@@ -579,8 +595,8 @@ class Client(QStackedWidget):
         refresh()
         return panel
 
-    def record(self, peer, sender, body):
-        entry = [sender, body, strftime("%H:%M"), ""]
+    def record(self, peer, sender, body, stamp=None):
+        entry = [sender, body, stamp or strftime("%H:%M"), ""]
         self.history[peer].append(entry)
         if isinstance(peer, GroupKey):
             self.groups.save(peer, entry)
@@ -606,16 +622,28 @@ class Client(QStackedWidget):
             return
         key, entry = self.pending.pop(mid)
         recipients = header.get("relayed_to",[])
+        stored = header.get("stored_for", [])
         ok = header["type"] == M.ACK and header.get("status") == "OK"
+        if ok and header.get("message_id") is not None:
+            self.seen.add(header["message_id"])
         if isinstance(key, GroupKey):
-            if ok and header.get("group_id") == key.id and recipients:
-                entry[3] = f"  ·  {len(recipients)} kişiye iletildi"
+            if ok and header.get("group_id") == key.id and (recipients or stored):
+                parts = [f"{len(recipients)} kişiye iletildi"] if recipients else []
+                if stored:
+                    parts.append(f"{len(stored)} kişi için saklandı")
+                entry[3] = "  ·  " + ", ".join(parts)
                 self.groups.save(key, entry)
             else:
                 entry[3] = "  ·  Gönderilemedi"
                 self.show_error(header.get("detail", "Mesaj gruba iletilemedi."))
+        elif ok and recipients == [key]:
+            entry[3] = "  ·  İletildi"
+        elif ok and stored == [key]:
+            entry[3] = "  ·  Çevrim dışı, sunucuda saklandı"
         else:
-            entry[3] = "  ·  İletildi" if ok and recipients == [key] else "  ·  Gönderim doğrulanamadı"
+            entry[3] = "  ·  Gönderilemedi"
+            if not ok:
+                self.show_error(header.get("detail", "Mesaj iletilemedi."))
         if key == self.target:
             self.render()
 
@@ -643,6 +671,11 @@ class Client(QStackedWidget):
                 return
         elif h.get("mode") == "SECURE":
             return
+        message_id = h.get("message_id")
+        if message_id is not None:
+            if message_id in self.seen:
+                return
+            self.seen.add(message_id)
         if group_key:
             self.record(group_key, sender, payload.decode("utf8", "replace"))
         elif "halka_pdf" in h:
@@ -659,6 +692,54 @@ class Client(QStackedWidget):
             self.files.packet(h)
         else:
             self.record(sender, sender, payload.decode("utf8", "replace"))
+
+    def request_history(self):
+        """Sunucu veritabanındaki son mesajları ve çevrim dışıyken gelenleri iste."""
+        self._history_id = uuid4().hex
+        self.commands.put(GroupRequest(M.HISTORY, self._history_id, {}))
+
+    def receive_history(self, h, payload):
+        if h["type"] != M.ACK:
+            self.show_error(h.get("detail", "Mesaj geçmişi alınamadı."))
+            return
+        try:
+            if self.aes_key is not None:
+                if h.get("mode") != "SECURE":
+                    return
+                payload = decrypt_frame_payload(self.aes_key, h.get("iv"), payload)
+            messages = json.loads(payload)["messages"]
+        except (SecurityError, ValueError, KeyError, TypeError):
+            self.show_error("Mesaj geçmişi çözülemedi.")
+            return
+        direct = defaultdict(list)
+        for m in messages:
+            if not isinstance(m, dict) or m.get("id") in self.seen:
+                continue
+            sender, body, chat = m.get("sender"), m.get("body"), m.get("chat")
+            if not all(isinstance(x, str) for x in (sender, body, chat)):
+                continue
+            self.seen.add(m.get("id"))
+            stamp = history_stamp(m.get("created_at"))
+            if m.get("is_group"):
+                # Okunmuş grup mesajları zaten yerel grup geçmişinde. Yalnız yenileri ekle.
+                key = GroupKey(chat)
+                group = self.groups.data.get(key)
+                if m.get("unread") and group and sender in group["members"]:
+                    self.record(key, sender, body, stamp)
+            elif is_peer(chat):
+                status = "  ·  Çevrim dışıyken geldi" if m.get("unread") else ""
+                direct[chat].append([sender, body, stamp, status])
+                if m.get("unread") and sender != self.me and chat != self.target:
+                    self.unread[chat] += 1
+        for peer, entries in direct.items():
+            self.history[peer][:0] = entries
+        if self.target in direct:
+            self.update_view()
+        else:
+            self.refresh()
+        count = sum(1 for m in messages if isinstance(m, dict) and m.get("unread"))
+        if count:
+            self.show_error(f"Çevrim dışıyken {count} yeni mesaj geldi.")
 
     def receive(self):
         self.files.expire()
@@ -708,6 +789,10 @@ class Client(QStackedWidget):
                 continue
             h, payload = data
             action = h.get("action")
+            if self._history_id is not None and h.get("msg_id") == self._history_id:
+                self._history_id = None
+                self.receive_history(h, payload)
+                continue
             if self.groups.handle(h):
                 continue
             if h["type"] in (M.TEXT, M.GROUP_TEXT):
@@ -737,6 +822,7 @@ class Client(QStackedWidget):
                 self.setCurrentIndex(1)
                 self.sync.start()
                 self.groups.request(M.LIST_GROUPS)
+                self.request_history()
                 self.update_view()
             elif h["type"] == M.ACK and action in (M.REGISTER,M.LIST_CLIENTS):
                 self.online = set(h["connected_clients"]) - {self.me} - RESERVED
@@ -754,6 +840,7 @@ class Client(QStackedWidget):
                         self.setCurrentIndex(1)
                         self.sync.start()
                         self.groups.request(M.LIST_GROUPS)
+                        self.request_history()
                         self.update_view()
                 else:
                     self.refresh()
