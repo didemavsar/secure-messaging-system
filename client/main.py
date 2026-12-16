@@ -8,6 +8,7 @@ from .message_handler import MessageHandler, chat_line
 
 HELP = """/list     Çevrim içi kullanıcıları yenile
 /to Ayse  Alıcı seç veya değiştir
+/pdf yol  Seçili alıcıya PDF gönder (örnek: /pdf "ders notu.pdf")
 /help     Komutları göster
 /exit     Çık
 Alıcı seçtikten sonra mesajını yazıp Enter'a bas."""
@@ -47,6 +48,14 @@ def handle_line(line, state, connection):
             return
         state.target = target
         print(f"Alıcı: {target}")
+    elif command == "/pdf" or command.startswith("/pdf "):
+        path = command[4:].strip()
+        if not state.target:
+            print("Önce /to kullanıcı_adı ile bir alıcı seç.")
+        elif not path:
+            print('Kullanım: /pdf "dosya yolu.pdf"')
+        else:
+            print(state.files.send(connection, state.target, path))
     elif command.startswith("/"):
         print("[HATA] Bilinmeyen komut. Komutlar için /help yaz.")
     elif not command:
@@ -62,12 +71,23 @@ def handle_line(line, state, connection):
 def run_session(connection, events, username):
     """Klavye ve ağ olaylarını sırayla işleyerek tek bir oturum durumu tut."""
     state = MessageHandler()
+    try:
+        session_loop(connection, events, username, state)
+    finally:
+        state.files.close()
+
+
+def session_loop(connection, events, username, state):
     state.request(connection, MessageType.REGISTER, client_id=username)
     threading.Thread(target=read_keyboard, args=(events,), daemon=True).start()
     while True:
+        state.files.expire()
         try:
             event, data = events.get(timeout=0.25)
         except Empty:
+            continue
+        if event == "pdf":
+            print(data)
             continue
         if event == "disconnect":
             print(f"[HATA] Sunucu bağlantısı kesildi. {data}")
@@ -86,7 +106,9 @@ def run_session(connection, events, username):
             continue
 
         registered = bool(state.username)
-        print(state.handle(*data))
+        message = state.handle_packet(*data)
+        if message:
+            print(message)
         if not registered and state.username:
             print(HELP)
             state.request(connection, MessageType.LIST_CLIENTS)
