@@ -25,6 +25,7 @@ from server.security import (
     finish_server_key_exchange,
     start_server_key_exchange,
 )
+from server.message_store import MessageStore
 from server.storage import FileStorageManager
 from server.users import UserRegistrationError, UserRegistry
 
@@ -41,6 +42,7 @@ class ClientSession:
     aes_key: bytes | None = None
     kex_algorithm: str | None = None
     pending_kex: PendingKeyExchange | None = None
+    registered: bool = False
 
 
 class RelayServer:
@@ -50,6 +52,10 @@ class RelayServer:
         users_path = self.config.users_file or (self.config.received_dir.parent / "users.json")
         self.users = UserRegistry(users_path)
         self.groups = GroupManager()
+        self.messages = MessageStore(self.config.db_path, limit=self.config.history_limit)
+        # Hazır olma denetimi ile kaydı, geçmiş okumasıyla aynı sırada tutar.
+        # Böylece çevrim dışı saklanan bir mesaj ne kaybolur ne de iki kez beklemede kalır.
+        self._delivery_lock = threading.Lock()
         self._clients: dict[str, ClientSession] = {}
         self._clients_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -184,7 +190,9 @@ class RelayServer:
             if old_id in self._clients and old_id != clean_id:
                 del self._clients[old_id]
             session.client_id = clean_id
+            session.registered = True
             self._clients[clean_id] = session
+        self.messages.add_user(clean_id)
         return clean_id
 
     def _unregister_session(self, session: ClientSession) -> None:
@@ -402,6 +410,10 @@ class RelayServer:
                     connected_clients=self.connected_client_ids(),
                 ),
             )
+            return
+
+        if msg_type == MessageType.HISTORY:
+            self._handle_history(session, header)
             return
 
         if msg_type == MessageType.KEY_EXCHANGE_INIT:
@@ -728,14 +740,24 @@ class RelayServer:
             self._send_error(session, "INVALID_UTF8", f"Metin UTF-8 değil: {exc}", msg_id=msg_id)
             return
 
-        resolved = self._require_targets(session, header, is_group=is_group)
-        if resolved is None:
-            return
-        targets, group_id = resolved
+        stored_for: list[str] = []
+        message_id: int | None = None
+        if self._is_storable_text(session, header, is_group):
+            resolved_stored = self._store_text(session, header, text, is_group)
+            if resolved_stored is None:
+                return
+            targets, group_id, stored_for, message_id = resolved_stored
+        else:
+            resolved = self._require_targets(session, header, is_group=is_group)
+            if resolved is None:
+                return
+            targets, group_id = resolved
 
         relay_header = dict(header)
         relay_header["sender"] = session.client_id
-        target_names = ", ".join(t.client_id for t in targets)
+        if message_id is not None:
+            relay_header["message_id"] = message_id
+        target_names = ", ".join([t.client_id for t in targets] + [f"{u} (çevrim dışı)" for u in stored_for])
 
         if is_group and group_id is not None:
             logger.info(
@@ -762,6 +784,9 @@ class RelayServer:
             encrypt_payload=self.is_secure,
         )
         ack_extra: dict[str, Any] = {"relayed_to": relayed_to}
+        if message_id is not None:
+            ack_extra["message_id"] = message_id
+            ack_extra["stored_for"] = stored_for
         if group_id is not None:
             ack_extra["group_id"] = group_id
         send_frame(
@@ -769,6 +794,93 @@ class RelayServer:
             session.send_lock,
             make_ack(header["type"], msg_id=msg_id, **ack_extra),
         )
+
+    def _is_storable_text(self, session: ClientSession, header: dict[str, Any], is_group: bool) -> bool:
+        """Veritabanına yalnız kayıtlı kullanıcıların gerçek sohbet mesajları yazılır.
+
+        PDF denetim paketleri (halka_pdf) ve "auto"/"other" yayınları saklanmaz.
+        """
+        if not session.registered or "halka_pdf" in header:
+            return False
+        if is_group:
+            return True
+        target = header.get("target")
+        return isinstance(target, str) and target.strip() not in {"", "auto", "other"}
+
+    def _is_ready(self, dest: ClientSession | None) -> bool:
+        return dest is not None and (not self.is_secure or dest.aes_key is not None)
+
+    def _store_text(
+        self,
+        session: ClientSession,
+        header: dict[str, Any],
+        text: str,
+        is_group: bool,
+    ) -> tuple[list[ClientSession], str | None, list[str], int] | None:
+        """Mesajı kaydeder. Hazır alıcıları ve çevrim dışı saklananları döndürür."""
+        msg_id = header.get("msg_id")
+        sender = session.client_id
+        group_id: str | None = None
+        if is_group:
+            group_id = str(header.get("group_id") or "")
+            try:
+                recipients = self.groups.other_members(group_id, sender)
+            except GroupError as exc:
+                self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+                return None
+            chat_for = {uid: group_id for uid in recipients}
+            own_chat = group_id
+        else:
+            target = str(header["target"]).strip()
+            if self._get_session(target) is None and not self.messages.is_known_user(target):
+                self._send_error(session, "NO_TARGET_CLIENT", f"Hedef istemci bulunamadı: {target}", msg_id=msg_id)
+                return None
+            recipients = [target]
+            chat_for = {target: sender}
+            own_chat = target
+
+        with self._delivery_lock:
+            ready: list[ClientSession] = []
+            offline: list[str] = []
+            for uid in recipients:
+                dest = self._get_session(uid)
+                if self._is_ready(dest):
+                    ready.append(dest)
+                else:
+                    offline.append(uid)
+            copies = {uid: (chat_for[uid], uid not in offline) for uid in recipients}
+            copies.setdefault(sender, (own_chat, True))
+            message_id = self.messages.save(sender, text, copies, is_group=is_group)
+        return ready, group_id, offline, message_id
+
+    def _handle_history(self, session: ClientSession, header: dict[str, Any]) -> None:
+        msg_id = header.get("msg_id")
+        if not session.registered:
+            self._send_error(session, "REGISTER_REQUIRED", "Geçmiş için önce kayıt olun.", msg_id=msg_id)
+            return
+        if self.is_secure and session.aes_key is None:
+            self._send_error(
+                session,
+                "KEY_EXCHANGE_REQUIRED",
+                "Güvenli modda geçmişi almadan önce anahtar değişimi yapmalısınız.",
+                msg_id=msg_id,
+            )
+            return
+
+        with self._delivery_lock:
+            messages = self.messages.fetch_history(session.client_id)
+        unread = sum(1 for m in messages if m["unread"])
+        logger.info(
+            "[%s] Geçmiş gönderildi: %s -> %s mesaj (%s çevrim dışıyken gelen)",
+            self.mode_label,
+            session.client_id,
+            len(messages),
+            unread,
+        )
+        payload = json.dumps({"messages": messages}, ensure_ascii=False).encode("utf-8")
+        ack = make_ack(MessageType.HISTORY, msg_id=msg_id, count=len(messages), unread=unread)
+        ack, payload = self._prepare_outgoing_payload(session, ack, payload)
+        send_frame(session.sock, session.send_lock, ack, payload)
 
     def _transfer_key(self, session: ClientSession, header: dict[str, Any]) -> str:
         filename = str(header.get("filename") or "document.pdf")
