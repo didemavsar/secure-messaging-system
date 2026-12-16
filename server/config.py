@@ -12,3 +12,4 @@ class ServerConfig:
     max_header_bytes: int = 65536
     max_payload_bytes: int = 100 * 1024 * 1024
     received_dir: Path = Path(__file__).resolve().parent / "received_files"
+    users_file: Path | None = None
