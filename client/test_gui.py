@@ -6,9 +6,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QLabel, QApplication, QPushButton, QFileDialog, QMessageBox
 from server.config import ServerConfig
-from server.relay_server import InsecureRelayServer
+from server.relay_server import RelayServer
+from .pdf_cards import send_packet
 from server.protocol import MessageType as M
 from .gui import Client
 
@@ -22,31 +24,119 @@ class GuiTest(unittest.TestCase):
             self.assertLess(time.monotonic(), limit, [w.warning.text() for w in self.windows])
 
     def test_private_delivery(self):
+        self.check_delivery("insecure")
+
+    def test_secure_delivery(self):
+        self.check_delivery("secure")
+
+    def test_groups_secure(self):
+        self.check_groups("secure")
+
+    def test_groups_insecure(self):
+        self.check_groups("insecure")
+
+    def check_groups(self, mode):
+        root = self.setup_clients(mode, ("Ada", "Ece", "Zeynep", "Umut"))
+        a, b, c, outsider = self.windows
+        for window in self.windows:
+            window.commands.put("list")
+        self.wait_for(lambda: all(w.people.count() == 3 for w in self.windows))
+        a.groups.create.click()
+        dialog = a.groups.dialog_window
+        self.assertFalse(dialog.submit.isEnabled())
+        dialog.name.setText("Proje")
+        for index in range(dialog.users.count()):
+            item = dialog.users.item(index)
+            if item.text() in ("Ece", "Zeynep"):
+                item.setCheckState(Qt.Checked)
+        dialog.submit.click()
+        self.wait_for(lambda: all(w.groups.list.count() == 1 for w in (a,b,c)))
+        self.wait_for(lambda: all(len(next(iter(w.groups.data.values()))["members"]) == 3
+                                  for w in (a,b,c)))
+        key = a.target
+        for w in (b,c):
+            w.groups.list.setCurrentRow(0)
+        self.wait_for(lambda: all(w.submit.isEnabled() for w in (a,b,c)))
+        self.assertFalse(a.pdf.isEnabled())
+        a.members.click()
+        members = a.groups.dialog_window
+        self.assertTrue(members.users.item(0).text().startswith("Ada"))
+        members.reject()
+        for w, body in [(a,"Merhaba grup"), (b,"Selam")]:
+            w.input.setText(body)
+            w.submit.click()
+            self.wait_for(lambda: all(x.history[key] and x.history[key][-1][1] == body
+                                      for x in (a,b,c)) and "iletildi" in w.history[key][-1][3])
+        labels = [x.text() for x in c.scroll.widget().findChildren(QLabel)]
+        self.assertTrue(any("Ada" in t and ":" in t for t in labels))
+        self.assertFalse(outsider.groups.data)
+        self.assertFalse(outsider.history.get(key))
+        c.people.setCurrentRow(0)
+        self.wait_for(lambda: c.target == "Ada" and c.pdf.isEnabled())
+        self.assertFalse(c.history["Ada"])
+        old = c.history[key].copy()
+        c.close()
+        self.wait_for(lambda: "Zeynep" not in self.server.connected_client_ids())
+        new = self.connect_client("Zeynep", mode)
+        self.wait_for(lambda: new.groups.list.count() == 1)
+        new.groups.list.setCurrentRow(0)
+        self.wait_for(lambda: new.history[key] == old)
+        self.assertEqual(new.target, key)
+        a.members.click()
+        dialog = a.groups.dialog_window
+        candidate = dialog.users.item(dialog.users.count() - 1)
+        self.assertEqual(candidate.text(), "Umut")
+        candidate.setCheckState(Qt.Checked)
+        dialog.submit.click()
+        self.wait_for(lambda: key in outsider.groups.data and
+                      "Umut" in new.groups.data[key]["members"])
+        self.assertFalse(outsider.history.get(key))
+        a.groups.create.click()
+        duplicate = a.groups.dialog_window
+        duplicate.name.setText("Proje")
+        duplicate.users.item(0).setCheckState(Qt.Checked)
+        duplicate.submit.click()
+        self.wait_for(lambda: "zaten" in a.error.text())
+        self.assertTrue(a.groups.create.isEnabled())
+        self.assertEqual(a.groups.list.count(), 1)
+        self.assertNotIn(b"Merhaba grup", (root / "Halka" / "groups.sqlite3").read_bytes())
+
+    def setup_clients(self, mode, names):
         self.app = QApplication.instance() or QApplication([])
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        server = InsecureRelayServer(ServerConfig(
+        location = patch("client.group_chat.QStandardPaths.writableLocation", return_value=str(root))
+        location.start()
+        self.addCleanup(location.stop)
+        server = self.server = RelayServer(ServerConfig(mode=mode,
             host="127.0.0.1", port=0, received_dir=root / "server"))
         server.start()
         self.addCleanup(server.stop)
         self.windows = []
-        for name in ("Ada", "Ece", "Zeynep"):
-            window = Client()
-            self.windows.append(window)
-            self.addCleanup(window.close)
-            window.user.setText(name)
-            window.port.setText(str(server.port))
-            window.join.click()
-            window.files.folder = root / name
-            self.wait_for(lambda: window.currentIndex() == 1)
+        for name in names:
+            self.connect_client(name, mode)
+        return root
+
+    def connect_client(self, name, mode):
+        window = Client()
+        self.windows.append(window)
+        self.addCleanup(window.close)
+        window.user.setText(name)
+        window.mode.setCurrentIndex(window.mode.findData(mode))
+        self.assertEqual(window.kex_algo.isHidden(), mode == "insecure")
+        window.port.setText(str(self.server.port))
+        window.join.click()
+        self.wait_for(lambda: window.currentIndex() == 1)
+        self.assertEqual(window.aes_key is not None, mode == "secure")
+        return window
+
+    def check_delivery(self, mode):
+        root = self.setup_clients(mode, ("Ada", "Ece", "Zeynep"))
         a, b, c = self.windows
         a.commands.put("list")
         self.wait_for(lambda: a.people.count() == 2)
         self.assertFalse(a.submit.isEnabled() or a.pdf.isEnabled())
-        with patch.object(QMessageBox, "information") as notice:
-            a.groups.create.click()
-            notice.assert_called_once_with(a.groups, "Gruplar", "Grup özelliği yakında eklenecek")
         for target in (None, "", "auto", "other"):
             for action in (M.TEXT, M.FILE_START, M.FILE_CHUNK, M.FILE_END, M.PDF):
                 with self.assertRaises(ValueError):
@@ -60,13 +150,58 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(b.history["Ada"][0][1], "Merhaba")
         path = root / "ders notu.pdf"
         data = b"%PDF-1.4\n" + b"x" * 140000 + b"\n%%EOF"
-        path.write_bytes(data)
-        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+        path.write_bytes(b"invalid")
+        def accept(box):
+            next(btn for btn in box.buttons() if btn.text() == "Gönder").click()
+
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")), \
+                patch.object(QMessageBox, "exec", accept):
             a.pdf.click()
+        outgoing = a.history["Ece"][1][1]
+        self.wait_for(lambda: outgoing.failed)
+        path.write_bytes(data)
+        next(x for x in a.scroll.widget().findChildren(QPushButton)
+             if x.text() == "Tekrar gönder").click()
         a.people.setCurrentRow(1)
-        self.wait_for(lambda: len(b.history["Ada"]) == 2 and "[ACK]" in a.history["Ece"][1][1])
-        for folder in ("server", "Ece"):
-            self.assertEqual([p.read_bytes() for p in (root / folder).glob("*.pdf")], [data])
+        self.wait_for(lambda: len(b.history["Ada"]) == 2 and a.history["Ece"][1][1].status == "İletildi")
+        self.assertEqual([p.read_bytes() for p in (root / "server").glob("*.pdf")], [data])
+        path.write_bytes(b"changed")
+        card = b.history["Ada"][1][1]
+        with patch("client.pdf_cards.serve") as serve:
+            send_packet(c.connection, "Ada", "get", card.token, c.aes_key,
+                        request="pdf/" + "1" * 32)
+            c.commands.put(("Ada", "barrier", ["", "", "", ""], c.aes_key))
+            self.wait_for(lambda: a.history["Zeynep"])
+            serve.assert_not_called()
+        self.assertIsNone(card.saved)
+        self.assertIsNone(card.inbox)
+        b.commands.put("list")
+        self.wait_for(lambda: b.people.count() == 2)
+        b.people.setCurrentRow(0)
+        def find(text):
+            return next((x for x in b.scroll.widget().findChildren(QPushButton) if x.text() == text), None)
+        self.wait_for(lambda: find("İndir"))
+        self.assertFalse(find("Aç").isEnabled())
+        dest = root / "koru.pdf"
+        dest.write_bytes(b"protected")
+        digest = card.digest
+        card.digest = "0" * 64
+        b.files.download(card, dest)
+        self.wait_for(lambda: card.inbox is None)
+        self.assertFalse(find("Aç").isEnabled())
+        self.assertEqual(dest.read_bytes(), b"protected")
+        card.digest = digest
+        for name in ("ilk.pdf", "tekrar.pdf"):
+            dest = root / name
+            with patch.object(QFileDialog, "exec", return_value=1), \
+                    patch.object(QFileDialog, "selectedFiles", return_value=[str(dest)]):
+                find("İndir").click()
+            self.wait_for(lambda: card.saved == dest)
+            self.assertEqual(dest.read_bytes(), data)
+            self.assertEqual(card.status, "İndirildi")
+            with patch("client.gui.QDesktopServices.openUrl", return_value=True) as launch:
+                find("Aç").click()
+                self.assertEqual(Path(launch.call_args.args[0].toLocalFile()), dest)
         c.receive()
         self.assertFalse(any(c.history.values()))
         self.assertFalse((root / "Zeynep").exists())

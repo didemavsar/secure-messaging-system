@@ -1,5 +1,6 @@
 """Proje kökünden python -m client.gui ile çalıştırın."""
 import sys
+import json
 from collections import defaultdict
 from queue import Queue, Empty
 from threading import Thread
@@ -14,26 +15,17 @@ from crypto.key_exchange import (
     encrypt_frame_payload,
     process_key_exchange_challenge,
 )
-from client.file_manager import FileManager
+from pathlib import Path
+from PySide6.QtCore import QObject, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QProgressBar
+from client.pdf_cards import send_packet, Card, Cards, size_text, SENDING, DOWNLOADING
 from client.direct import RESERVED, addressed_to
 from client.connection import Connection
 from server.protocol import MessageType as M
 from server.security import SecurityError
 
-class GroupPanel(QWidget):
-    """Grup işlemleri birebir sohbet seçiminden bağımsızdır."""
-
-    def __init__(self):
-        super().__init__()
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(label("Gruplar", "title"))
-        layout.addWidget(label("Henüz kullanılamıyor", "muted"))
-        self.create = button("+  Grup oluştur", self.show_notice, "soft")
-        layout.addWidget(self.create)
-
-    def show_notice(self):
-        QMessageBox.information(self, "Gruplar", "Grup özelliği yakında eklenecek")
+from client.group_chat import GroupPanel, GroupKey, GroupRequest, GroupHistory, HistoryJob
 
 
 STYLE = """
@@ -86,28 +78,47 @@ def button(value, fn, name=""):
 
 def network(host, port, user, commands, events):
     """Bağlantı ve yazma işlemlerini Qt iş parçacığından ayır."""
+    history = GroupHistory()
     conn = None
     try:
-        conn = Connection(host, port, events)
+        try:
+            conn = Connection(host, port, events)
+        except TimeoutError:
+            events.put(("disconnect", f"{host}:{port} yanıt vermedi. Sunucu IP’sini, ağı ve güvenlik duvarını kontrol edin."))
+            return
+        except ConnectionRefusedError:
+            events.put(("disconnect", f"{host}:{port} bağlantıyı reddetti. Sunucunun bu adreste çalıştığını kontrol edin."))
+            return
         events.put(("connected", conn))
         conn.send(M.REGISTER, client_id=user)
         while True:
             job = commands.get()
             if job is None:
                 break
-            if job == "list":
+            if isinstance(job, GroupRequest):
+                conn.send(job.action, msg_id=job.mid, **job.fields)
+            elif isinstance(job, HistoryJob):
+                history.run(job, events)
+            elif isinstance(job, dict):
+                send_packet(conn, **job)
+            elif job == "list":
                 conn.send(M.LIST_CLIENTS)
             else:
                 target, body, entry, aes_key = job
+                if isinstance(target, GroupKey):
+                    action, address = M.GROUP_TEXT, {"group_id": target.id}
+                else:
+                    action, address = M.TEXT, {"target": target}
                 if aes_key is not None:
                     iv_b64, ciphertext = encrypt_frame_payload(aes_key, body.encode("utf-8"))
-                    mid = conn.send(M.TEXT, ciphertext, target=target, mode="SECURE", iv=iv_b64)
+                    mid = conn.send(action, ciphertext, **address, mode="SECURE", iv=iv_b64)
                 else:
-                    mid = conn.send(M.TEXT, body.encode(), target=target, mode="INSECURE")
+                    mid = conn.send(action, body.encode(), **address, mode="INSECURE")
                 events.put(("sent", (mid, target, entry)))
     except Exception as exc:
         events.put(("disconnect", str(exc)))
     finally:
+        history.close()
         if conn:
             conn.close()
 
@@ -135,9 +146,17 @@ class Client(QStackedWidget):
             form.addWidget(label(title, "muted"))
             form.addWidget(field)
             field.returnPressed.connect(self.start)
-        form.addWidget(label("Anahtar dağıtımı (Güvenli Mod)", "muted"))
+        form.addWidget(label("Bağlantı modu", "muted"))
+        self.mode = QComboBox()
+        self.mode.addItem("Güvenli Mod", "secure")
+        self.mode.addItem("Güvensiz Mod", "insecure")
+        form.addWidget(self.mode)
+        self.kex_label = label("Anahtar dağıtımı", "muted")
+        form.addWidget(self.kex_label)
         form.addWidget(self.kex_algo)
         self.warning = label("", "alert")
+        self.warning.setWordWrap(True)
+        self.mode.currentIndexChanged.connect(self.update_mode)
         form.addWidget(self.warning)
         self.join = button("Bağlan", self.start)
         form.addWidget(self.join)
@@ -159,8 +178,8 @@ class Client(QStackedWidget):
         self.people = QListWidget()
         self.people.currentItemChanged.connect(self.select)
         left.addWidget(self.people, 1)
-        self.groups = GroupPanel()
-        left.addWidget(self.groups)
+        self.groups = GroupPanel(self)
+        left.addWidget(self.groups, 1)
         left.addWidget(button("Bağlantıyı kes", lambda: self.stop(), "soft"))
         main, right = box(margin=0)
         layout.addWidget(main, 1)
@@ -168,10 +187,17 @@ class Client(QStackedWidget):
         self.title = label("", "title")
         row.addWidget(self.title, 1)
         self.sec_badge = label("Şifreleme kapalı", "alert")
+        self.members = button("Üyeler", lambda: self.groups.dialog(self.target), "soft")
+        row.addWidget(self.members)
         row.addWidget(self.sec_badge)
         right.addWidget(bar)
         self.info = label("", "muted")
         right.addWidget(self.info)
+        self.error = label("", "alert")
+        self.error.hide()
+        self.error_timer = QTimer(self, interval=6500, singleShot=True)
+        self.error_timer.timeout.connect(self.error.hide)
+        right.addWidget(self.error)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         right.addWidget(self.scroll, 1)
@@ -194,6 +220,12 @@ class Client(QStackedWidget):
         self.deadline.timeout.connect(lambda: self.stop("Bağlantı zaman aşımına uğradı."))
         self.stop()
 
+    def update_mode(self):
+        secure = self.mode.currentData() == "secure"
+        self.kex_label.setVisible(secure)
+        self.kex_algo.setVisible(secure)
+        self.warning.setText("" if secure else "Mesajlar şifrelenmez ve sunucuda görülebilir.")
+
     def start(self):
         if self.commands is not None:
             return
@@ -210,6 +242,8 @@ class Client(QStackedWidget):
             self.warning.setText("Bir ad gir. auto ve other sunucuya ayrılmıştır.")
             return
         self.join.setEnabled(False)
+        self.mode.setEnabled(False)
+        self.kex_algo.setEnabled(False)
         self.warning.setText("Bağlanıyor…")
         self.history, self.unread, self.drafts = defaultdict(list), defaultdict(int), {}
         self.pending, self.early = {}, {}
@@ -217,7 +251,9 @@ class Client(QStackedWidget):
         self.server_mode, self.aes_key = "insecure", None
         self.selected_kex = self.kex_algo.currentText()
         self._pending_kex_id = self._pending_kex_key = None
-        self.files = FileManager()
+        self.groups.reset(host, port, self.me)
+        self.error.hide()
+        self.files = Cards(self)
         self.connection = None
         self.events, self.commands = Queue(), Queue()
         Thread(target=network, args=(host,port,self.me,self.commands,self.events), daemon=True).start()
@@ -230,7 +266,14 @@ class Client(QStackedWidget):
         self.sec_badge.style().unpolish(self.sec_badge)
         self.sec_badge.style().polish(self.sec_badge)
 
+    def show_error(self, message):
+        self.error.setText(message)
+        self.error.show()
+        self.error_timer.start()
+
     def stop(self, reason=""):
+        if self.groups.dialog_window:
+            self.groups.dialog_window.reject()
         for timer in (self.poll,self.sync,self.deadline):
             timer.stop()
         if self.commands is not None:
@@ -241,7 +284,11 @@ class Client(QStackedWidget):
         self._pending_kex_id = self._pending_kex_key = None
         self.setCurrentIndex(0)
         self.join.setEnabled(True)
-        self.warning.setText(reason or "Mesajlar şifrelenmez ve sunucuda görülebilir.")
+        self.mode.setEnabled(True)
+        self.kex_algo.setEnabled(True)
+        self.update_mode()
+        if reason:
+            self.warning.setText(reason)
         self.input.clear()
         self.search.blockSignals(True)
         self.search.clear()
@@ -256,6 +303,7 @@ class Client(QStackedWidget):
         self.people.blockSignals(True)
         self.people.clear()
         keys = self.online.union(self.history, self.drafts, {self.target}) - RESERVED
+        keys = {k for k in keys if isinstance(k, str)}
         for key in sorted(keys, key=lambda x:(x not in self.online,x.casefold())):
             if self.search.text().casefold() not in key.casefold():
                 continue
@@ -269,21 +317,38 @@ class Client(QStackedWidget):
             if key == self.target:
                 self.people.setCurrentItem(item)
         self.people.blockSignals(False)
-        active = self.target in self.online
-        self.title.setText(self.target or "Birebir sohbet")
-        status = "●  Çevrim içi" if active else "Çevrim dışı"
-        self.info.setText(status if self.target else "Kullanıcılar listesinden bir kişi seç.")
-        for control in (self.input, self.submit, self.pdf):
-            control.setEnabled(active)
-        self.input.setPlaceholderText("Mesaj yaz…" if active else "Çevrim içi bir kişi seç…")
+        self.groups.refresh()
+        group = self.groups.data.get(self.target)
+        self.members.setVisible(bool(group))
+        if group:
+            users = group["members"]
+            count = sum(u in self.online for u in users)
+            self.title.setText(group["group_name"])
+            self.members.setText(f"Üyeler ({len(users)})")
+            self.info.setText(f"Senin dışında {count} kişi çevrim içi" if count
+                              else "Diğer üyeler çevrim dışı.")
+            active = bool(count)
+        else:
+            active = self.target in self.online
+            self.title.setText(self.target or "Sohbet")
+            status = "●  Çevrim içi" if active else "Çevrim dışı"
+            self.info.setText(status if self.target else "Bir kişi veya grup seç.")
+        self.pdf.setEnabled(active and not group)
+        self.input.setEnabled(active)
+        self.submit.setEnabled(active)
+        self.input.setPlaceholderText("Mesaj yaz…" if active else
+                                      "Çevrim içi üye bekleniyor…" if group else "Bir sohbet seç…")
 
     def select(self, item, previous):
         if item:
-            self.drafts[self.target] = self.input.text()
-            self.target = item.data(Qt.UserRole)
-            self.input.setText(self.drafts.get(self.target,""))
-            self.unread[self.target] = 0
-            QTimer.singleShot(0, self.update_view)
+            self.open_chat(item.data(Qt.UserRole))
+
+    def open_chat(self, key):
+        self.drafts[self.target] = self.input.text()
+        self.target = key
+        self.input.setText(self.drafts.get(key, ""))
+        self.unread[key] = 0
+        QTimer.singleShot(0, self.update_view)
 
     def update_view(self):
         self.refresh()
@@ -294,7 +359,7 @@ class Client(QStackedWidget):
         area, col = box()
         col.addStretch()
         if not self.target:
-            col.addWidget(label("Mesaj veya PDF göndermek için bir kişi seç.", "muted"), 0, Qt.AlignCenter)
+            col.addWidget(label("Mesaj göndermek için bir kişi veya grup seç.", "muted"), 0, Qt.AlignCenter)
             col.addStretch()
         elif not self.history[self.target]:
             hint = label("Henüz mesaj yok. İlk mesajı sen yaz.", "muted")
@@ -303,6 +368,9 @@ class Client(QStackedWidget):
         for sender, body, stamp, status in self.history[self.target]:
             mine = sender == self.me
             align = Qt.AlignRight if mine else Qt.AlignLeft
+            if isinstance(body, Card):
+                col.addWidget(self.pdf_card(body, stamp), 0, align)
+                continue
             bubble = label(body, "mine" if mine else "theirs")
             bubble.setWordWrap(False)
             bubble.setParent(area)
@@ -312,7 +380,8 @@ class Client(QStackedWidget):
             bubble.setMinimumHeight(bubble.heightForWidth(bubble.width()))
             bubble.setTextInteractionFlags(Qt.TextSelectableByMouse)
             col.addWidget(bubble,0,align)
-            col.addWidget(label(stamp + status,"muted"),0,align)
+            prefix = f"{sender}  ·  " if isinstance(self.target, GroupKey) else ""
+            col.addWidget(label(prefix + stamp + status,"muted"),0,align)
         self.scroll.setWidget(area)
         QTimer.singleShot(0,self.bottom)
 
@@ -322,35 +391,104 @@ class Client(QStackedWidget):
 
     def choose_pdf(self):
         peer, connection = self.target, self.connection
-        if peer not in self.online or not connection:
-            return
         path, _ = QFileDialog.getOpenFileName(self, "PDF seç", "", "PDF (*.pdf *.PDF)")
-        if not path or not self.commands or connection is not self.connection:
+        if not path or connection is not self.connection:
             return
-        if peer not in self.online:
-            QMessageBox.warning(self, "PDF", "Alıcı çevrim dışı.")
+        source = Path(path)
+        try:
+            size = source.stat().st_size
+        except OSError:
+            QMessageBox.warning(self, "PDF", "Dosya okunamadı.")
             return
-        result = self.files.send(connection, peer, path)
-        if result.startswith("[HATA]"):
-            QMessageBox.warning(self, "PDF", result)
-            return
-        self.upload_entry = self.record(peer, self.me, result)
+        prompt = QMessageBox(self)
+        prompt.setTextFormat(Qt.PlainText)
+        prompt.setWindowTitle("PDF gönder")
+        prompt.setText(f"{source.name}\n{size_text(size)}\n\n{peer} kişisine gönderilsin mi?")
+        send = prompt.addButton("Gönder", QMessageBox.AcceptRole)
+        prompt.addButton("Vazgeç", QMessageBox.RejectRole)
+        prompt.exec()
+        if prompt.clickedButton() == send and self.commands and connection is self.connection:
+            card = Card(peer, source.name, size, source)
+            self.record(peer, self.me, card)
+            self.files.upload(card)
+
+    def download_pdf(self, card):
+        files = self.files
+        dialog = QFileDialog(self, "PDF kaydet", "", "PDF (*.pdf)")
+        dialog.setAcceptMode(QFileDialog.AcceptSave)
+        dialog.setDefaultSuffix("pdf")
+        dialog.selectFile(card.name)
+        if dialog.exec() and self.commands and self.files is files:
+            path = Path(dialog.selectedFiles()[0])
+            if path.suffix.lower() != ".pdf":
+                QMessageBox.warning(self, "PDF", "Dosya adı .pdf ile bitmeli.")
+                return
+            files.download(card, path)
+
+    def pdf_card(self, card, stamp):
+        panel, layout = box(name="card", margin=12)
+        panel.setFixedWidth(310)
+        head = QHBoxLayout()
+        icon = label("PDF")
+        icon.setStyleSheet("background:#c33950;color:white;font-weight:bold;border-radius:6px;padding:7px")
+        icon.setFixedSize(51, 44)
+        head.addWidget(icon)
+        title = label()
+        title.setToolTip(card.name)
+        title.setText(title.fontMetrics().elidedText(card.name, Qt.ElideMiddle, 214))
+        head.addWidget(title, 1)
+        layout.addLayout(head)
+        meta = label("", "muted")
+        layout.addWidget(meta)
+        bar = QProgressBar()
+        bar.setTextVisible(False)
+        bar.setFixedHeight(6)
+        bar.setStyleSheet("QProgressBar{background:#eeecff;border:0} QProgressBar::chunk{background:#5548d9}")
+        layout.addWidget(bar)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        if card.source:
+            retry = button("Tekrar gönder", lambda: self.files.upload(card), "soft")
+            actions.addWidget(retry)
+        else:
+            def open_pdf():
+                if not card.saved or not card.saved.is_file():
+                    card.saved = None
+                    card.update("Dosya bulunamadı. Yeniden indir.")
+                elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(card.saved))):
+                    QMessageBox.warning(self, "PDF", "PDF görüntüleyici açılamadı.")
+            download = button("İndir", lambda: self.download_pdf(card), "soft")
+            launch = button("Aç", open_pdf, "soft")
+            actions.addWidget(download)
+            actions.addWidget(launch)
+
+        def refresh():
+            busy = card.status in (SENDING, DOWNLOADING)
+            state = card.status + (f" %{card.percent}" if busy else "")
+            meta.setText("  ·  ".join(filter(None, [size_text(card.size), stamp, state])))
+            bar.setVisible(busy)
+            bar.setValue(card.percent)
+            if card.source:
+                retry.setVisible(card.failed)
+            else:
+                download.setEnabled(not busy)
+                launch.setEnabled(bool(card.saved) and not busy)
+        link = card.changed.connect(refresh)
+        panel.destroyed.connect(lambda: QObject.disconnect(link))
+        refresh()
+        return panel
 
     def record(self, peer, sender, body):
         entry = [sender, body, strftime("%H:%M"), ""]
         self.history[peer].append(entry)
+        if isinstance(peer, GroupKey):
+            self.groups.save(peer, entry)
         if peer == self.target:
             self.render()
         elif sender != self.me:
             self.unread[peer] += 1
             self.refresh()
         return entry
-
-    def progress(self, message):
-        if message:
-            self.upload_entry[1] = message
-            if self.files.upload.target == self.target:
-                self.render()
 
     def send(self):
         body = self.input.text().strip()
@@ -367,19 +505,62 @@ class Client(QStackedWidget):
             return
         key, entry = self.pending.pop(mid)
         recipients = header.get("relayed_to",[])
-        ok = header["type"] == M.ACK and header.get("status") == "OK" and recipients == [key]
-        entry[3] = ("  ·  İletildi" if ok else "  ·  Gönderim doğrulanamadı")
+        ok = header["type"] == M.ACK and header.get("status") == "OK"
+        if isinstance(key, GroupKey):
+            if ok and header.get("group_id") == key.id and recipients:
+                entry[3] = f"  ·  {len(recipients)} kişiye iletildi"
+                self.groups.save(key, entry)
+            else:
+                entry[3] = "  ·  Gönderilemedi"
+                self.show_error(header.get("detail", "Mesaj gruba iletilemedi."))
+        else:
+            entry[3] = "  ·  İletildi" if ok and recipients == [key] else "  ·  Gönderim doğrulanamadı"
         if key == self.target:
             self.render()
 
-    def timeout_notice(self, sender, message):
-        if sender:
-            self.record(sender, sender, message)
+    def receive_text(self, h, payload):
+        # Üyelik listesi gelmeden ulaşan mesajları doğrulama sonrasına bırak.
+        if h["type"] == M.GROUP_TEXT and self.groups.waiting is not None:
+            self.groups.waiting.append((h, payload))
+            return
+        group_key = None
+        if h["type"] == M.GROUP_TEXT:
+            group_key = GroupKey(h.get("group_id"))
+            group = self.groups.data.get(group_key)
+            if not group or h.get("sender") not in group["members"]:
+                return
+        elif not addressed_to(h, self.me):
+            return
+        sender = h["sender"]
+        if self.aes_key is not None:
+            if h.get("mode") != "SECURE":
+                return
+            try:
+                payload = decrypt_frame_payload(self.aes_key, h.get("iv"), payload)
+            except SecurityError:
+                self.show_error("Mesaj çözülemedi.")
+                return
+        elif h.get("mode") == "SECURE":
+            return
+        if group_key:
+            self.record(group_key, sender, payload.decode("utf8", "replace"))
+        elif "halka_pdf" in h:
+            if self.aes_key is not None:
+                try:
+                    fields = json.loads(payload)
+                except (ValueError, RecursionError):
+                    return
+                if not isinstance(fields, dict):
+                    return
+                h = dict(fields, sender=sender)
+                if "halka_pdf" not in h:
+                    return
+            self.files.packet(h)
         else:
-            self.progress(message)
+            self.record(sender, sender, payload.decode("utf8", "replace"))
 
     def receive(self):
-        self.files.expire(self.timeout_notice)
+        self.files.expire()
         for _ in range(50):
             try:
                 kind, data = self.events.get_nowait()
@@ -390,8 +571,33 @@ class Client(QStackedWidget):
             if kind == "connected":
                 self.connection = data
                 continue
-            if kind == "pdf":
-                self.progress(data)
+            if kind == "upload":
+                self.files.progress(*data)
+                continue
+            if kind == "served":
+                self.files.serving.discard(data)
+                continue
+            if kind == "saving":
+                card, percent = data
+                card.update(DOWNLOADING, percent)
+                continue
+            if kind == "saved":
+                card, path = data
+                card.inbox = None
+                if path:
+                    card.saved = path
+                    card.update("İndirildi")
+                else:
+                    card.update("İndirme başarısız. Tekrar dene.")
+                continue
+            if kind == "group_history":
+                key, entries = data
+                self.history[key][:0] = entries
+                if key == self.target:
+                    self.render()
+                continue
+            if kind == "history_error":
+                self.show_error("Grup geçmişine erişilemedi. Yeni mesajlar kaydedilemeyebilir.")
                 continue
             if kind == "sent":
                 mid,key,entry = data
@@ -401,26 +607,10 @@ class Client(QStackedWidget):
                 continue
             h, payload = data
             action = h.get("action")
-            if h["type"] in (M.TEXT, M.FILE_START, M.FILE_CHUNK, M.FILE_END):
-                if not addressed_to(h, self.me):
-                    continue
-                sender = h["sender"]
-                if h["type"] == M.TEXT:
-                    text_bytes = payload
-                    if h.get("mode") == "SECURE":
-                        if self.aes_key is None:
-                            self.record(sender, sender, "[HATA] Şifreli mesaj için AES anahtarı hazır değil.")
-                            continue
-                        try:
-                            text_bytes = decrypt_frame_payload(self.aes_key, h.get("iv"), payload)
-                        except SecurityError as exc:
-                            self.record(sender, sender, f"[HATA] {exc.detail}")
-                            continue
-                    self.record(sender, sender, text_bytes.decode("utf8", "replace"))
-                else:
-                    result = self.files.receive(h, payload)
-                    if result and (h["type"] == M.FILE_END or result.startswith("[HATA]")):
-                        self.record(sender, sender, result)
+            if self.groups.handle(h):
+                continue
+            if h["type"] in (M.TEXT, M.GROUP_TEXT):
+                self.receive_text(h, payload)
             elif h["type"] == M.KEY_EXCHANGE_CHALLENGE:
                 if h.get("msg_id") != self._pending_kex_id or not self.connection:
                     continue
@@ -430,17 +620,14 @@ class Client(QStackedWidget):
                     return self.stop(exc.detail)
                 self._pending_kex_key = aes_key
                 self.connection.send(M.KEY_EXCHANGE_FINISH, msg_id=self._pending_kex_id, **finish_fields)
-            elif h["type"] in (M.ACK, M.ERROR) and self.files.matches(h):
-                result = self.files.reply(h)
-                if result:
-                    self.progress(self.files.upload.path.name + " · " + result)
+            elif h["type"] in (M.ACK, M.ERROR) and self.files.reply(h):
+                continue
             elif h["type"] == M.ERROR and not self.sync.isActive():
                 return self.stop(h.get("detail","Kullanıcı adı kabul edilmedi."))
             elif h["type"] == M.ACK and action == "KEY_EXCHANGE":
                 if h.get("msg_id") != self._pending_kex_id or self._pending_kex_key is None:
                     continue
                 self.aes_key = self._pending_kex_key
-                self.files.aes_key = self.aes_key
                 self._pending_kex_key = None
                 algo = h.get("algorithm", self.selected_kex)
                 self._set_security_badge(f"Şifreli · {algo} · AES-128", secure=True)
@@ -448,11 +635,14 @@ class Client(QStackedWidget):
                 self.account.setText(f"●  {self.me}   ·   {algo}")
                 self.setCurrentIndex(1)
                 self.sync.start()
+                self.groups.request(M.LIST_GROUPS)
                 self.update_view()
             elif h["type"] == M.ACK and action in (M.REGISTER,M.LIST_CLIENTS):
                 self.online = set(h["connected_clients"]) - {self.me} - RESERVED
                 if action == M.REGISTER:
-                    self.server_mode = h.get("mode", "insecure")
+                    self.server_mode = h.get("mode")
+                    if self.server_mode != self.mode.currentData():
+                        return self.stop("Seçilen mod sunucu moduyla uyuşmuyor. Bağlantı kesildi.")
                     if self.server_mode == "secure":
                         self.warning.setText(f"Anahtar dağıtımı yapılıyor ({self.selected_kex})…")
                         self._pending_kex_id = self.connection.send(M.KEY_EXCHANGE_INIT, algorithm=self.selected_kex)
@@ -462,10 +652,11 @@ class Client(QStackedWidget):
                         self.account.setText("●  " + self.me + "   ·   Bağlı")
                         self.setCurrentIndex(1)
                         self.sync.start()
+                        self.groups.request(M.LIST_GROUPS)
                         self.update_view()
                 else:
                     self.refresh()
-            elif action == M.TEXT or h["type"] == M.ERROR:
+            elif action in (M.TEXT, M.GROUP_TEXT) or h["type"] == M.ERROR:
                 self.confirm(h.get("msg_id"),h)
 
 if __name__ == "__main__":
