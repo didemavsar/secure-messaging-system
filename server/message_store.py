@@ -1,13 +1,14 @@
 """Sunucudaki merkezi SQLite mesaj deposu.
 
 Her mesaj, konuşmadaki her kullanıcı (owner) için ayrı bir satır olarak tutulur.
-Saklama kuralı (kullanıcı başına):
+Saklama kuralı her sohbet için ayrı uygulanır (kullanıcı + karşı taraf veya grup):
   * Henüz teslim edilmemiş (çevrim dışıyken gelen) mesajların hepsi saklanır.
-  * Teslim edilmiş mesajlardan yalnızca en yeni ``limit`` (varsayılan 10) tanesi
-    saklanır, daha eskileri silinir.
-Kullanıcı bağlanıp geçmişi istediğinde: teslim edilmemişlerin tamamı ve onlardan
-önceki son ``limit`` mesaj gönderilir. Ardından hepsi teslim edildi sayılır ve
-yeniden yalnız en yeni ``limit`` mesaj kalacak şekilde temizlenir.
+  * Teslim edilmiş mesajlardan sohbet başına yalnızca en yeni ``limit``
+    (varsayılan 10) tanesi saklanır, daha eskileri silinir. 10'dan az mesajı
+    olan sohbetin hepsi kalır.
+Kullanıcı bağlanıp geçmişi istediğinde: her sohbetin teslim edilmemiş mesajlarının
+tamamı ve onlardan önceki son ``limit`` mesajı gönderilir. Ardından hepsi teslim
+edildi sayılır ve her sohbette yeniden yalnız en yeni ``limit`` mesaj kalır.
 """
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,7 +100,7 @@ class MessageStore:
         return msg_key
 
     def fetch_history(self, owner: str) -> list[dict[str, Any]]:
-        """Teslim edilmemişlerin hepsini ve onlardan önceki son ``limit`` mesajı döndürür."""
+        """Her sohbetin teslim edilmemişlerini ve onlardan önceki son ``limit`` mesajını döndürür."""
         with self._lock, self._db:
             unread = self._db.execute(
                 "SELECT id, msg_key, chat, is_group, sender, body, created_at, delivered "
@@ -107,8 +108,10 @@ class MessageStore:
                 (owner,),
             ).fetchall()
             earlier = self._db.execute(
-                "SELECT id, msg_key, chat, is_group, sender, body, created_at, delivered "
-                "FROM messages WHERE owner=? AND delivered=1 ORDER BY id DESC LIMIT ?",
+                "SELECT id, msg_key, chat, is_group, sender, body, created_at, delivered FROM ("
+                "  SELECT *, ROW_NUMBER() OVER (PARTITION BY chat, is_group ORDER BY id DESC) AS sira"
+                "  FROM messages WHERE owner=? AND delivered=1"
+                ") WHERE sira <= ?",
                 (owner, self.limit),
             ).fetchall()
             rows = sorted(earlier + unread)
@@ -130,21 +133,29 @@ class MessageStore:
             for _, msg_key, chat, is_group, sender, body, created_at, delivered in rows
         ]
 
-    def count(self, owner: str) -> tuple[int, int]:
-        """(teslim edilmiş, teslim edilmemiş) satır sayısı. Test ve kayıt için."""
+    def count(self, owner: str, chat: str | None = None) -> tuple[int, int]:
+        """(teslim edilmiş, teslim edilmemiş) satır sayısı; chat verilirse yalnız o sohbet."""
+        query = (
+            "SELECT COALESCE(SUM(delivered), 0), COALESCE(SUM(1 - delivered), 0) "
+            "FROM messages WHERE owner=?"
+        )
+        params: tuple[str, ...] = (owner,)
+        if chat is not None:
+            query += " AND chat=?"
+            params += (chat,)
         with self._lock:
-            row = self._db.execute(
-                "SELECT COALESCE(SUM(delivered), 0), COALESCE(SUM(1 - delivered), 0) "
-                "FROM messages WHERE owner=?",
-                (owner,),
-            ).fetchone()
+            row = self._db.execute(query, params).fetchone()
         return int(row[0]), int(row[1])
 
     def _prune(self, owner: str) -> None:
+        """Kullanıcının her sohbetinde teslim edilmiş en yeni ``limit`` mesaj dışındakileri siler."""
         # Kilit ve işlem çağıran tarafından tutulur.
         self._db.execute(
-            "DELETE FROM messages WHERE owner=? AND delivered=1 AND id NOT IN ("
-            "  SELECT id FROM messages WHERE owner=? AND delivered=1 ORDER BY id DESC LIMIT ?"
+            "DELETE FROM messages WHERE id IN ("
+            "  SELECT id FROM ("
+            "    SELECT id, ROW_NUMBER() OVER (PARTITION BY chat, is_group ORDER BY id DESC) AS sira"
+            "    FROM messages WHERE owner=? AND delivered=1"
+            "  ) WHERE sira > ?"
             ")",
-            (owner, owner, self.limit),
+            (owner, self.limit),
         )
