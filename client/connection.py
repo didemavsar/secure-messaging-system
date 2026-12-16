@@ -2,7 +2,8 @@ import socket
 import threading
 import uuid
 
-from server.protocol import ProtocolError, read_frame, send_frame
+from server.protocol import MessageType as M, ProtocolError, read_frame, send_frame
+from .direct import is_peer
 
 
 class Connection:
@@ -17,9 +18,13 @@ class Connection:
         self.listener = threading.Thread(target=self._listen)
         self.listener.start()
 
-    def send(self, action, payload=b"", **fields):
+    def send(self, action, payload=b"", *, msg_id=None, **fields):
         """send_frame, encode_frame ile paketi oluşturur ve kilitle gönderir."""
-        msg_id = str(uuid.uuid4())
+        # Aynı PDF'nin tüm parçaları sunucuda tek kimlikle izlenir.
+        if action in (M.TEXT, M.PDF, M.FILE_START, M.FILE_CHUNK, M.FILE_END):
+            if not is_peer(fields.get("target")):
+                raise ValueError("Tek bir alıcı seçin.")
+        msg_id = msg_id or str(uuid.uuid4())
         header = {"type": action, "msg_id": msg_id, **fields}
         send_frame(self.sock, self.send_lock, header, payload)
         return msg_id
