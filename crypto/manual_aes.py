@@ -105,22 +105,28 @@ def _inv_shift_rows(state: list[list[int]]) -> None:
         state[r] = state[r][-r:] + state[r][:-r]
 
 
+# MixColumns sabit katsay?lar? i?in GF(2^8) ?arp?mlar?n? bir kez hesapla.
+_M2, _M3, _M9, _M11, _M13, _M14 = (
+    bytes(_gf_mul(k, x) for x in range(256)) for k in (2, 3, 9, 11, 13, 14)
+)
+
+
 def _mix_columns(state: list[list[int]]) -> None:
     for c in range(4):
         s0, s1, s2, s3 = state[0][c], state[1][c], state[2][c], state[3][c]
-        state[0][c] = _gf_mul(2, s0) ^ _gf_mul(3, s1) ^ s2 ^ s3
-        state[1][c] = s0 ^ _gf_mul(2, s1) ^ _gf_mul(3, s2) ^ s3
-        state[2][c] = s0 ^ s1 ^ _gf_mul(2, s2) ^ _gf_mul(3, s3)
-        state[3][c] = _gf_mul(3, s0) ^ s1 ^ s2 ^ _gf_mul(2, s3)
+        state[0][c] = _M2[s0] ^ _M3[s1] ^ s2 ^ s3
+        state[1][c] = s0 ^ _M2[s1] ^ _M3[s2] ^ s3
+        state[2][c] = s0 ^ s1 ^ _M2[s2] ^ _M3[s3]
+        state[3][c] = _M3[s0] ^ s1 ^ s2 ^ _M2[s3]
 
 
 def _inv_mix_columns(state: list[list[int]]) -> None:
     for c in range(4):
         s0, s1, s2, s3 = state[0][c], state[1][c], state[2][c], state[3][c]
-        state[0][c] = _gf_mul(14, s0) ^ _gf_mul(11, s1) ^ _gf_mul(13, s2) ^ _gf_mul(9, s3)
-        state[1][c] = _gf_mul(9, s0) ^ _gf_mul(14, s1) ^ _gf_mul(11, s2) ^ _gf_mul(13, s3)
-        state[2][c] = _gf_mul(13, s0) ^ _gf_mul(9, s1) ^ _gf_mul(14, s2) ^ _gf_mul(11, s3)
-        state[3][c] = _gf_mul(11, s0) ^ _gf_mul(13, s1) ^ _gf_mul(9, s2) ^ _gf_mul(14, s3)
+        state[0][c] = _M14[s0] ^ _M11[s1] ^ _M13[s2] ^ _M9[s3]
+        state[1][c] = _M9[s0] ^ _M14[s1] ^ _M11[s2] ^ _M13[s3]
+        state[2][c] = _M13[s0] ^ _M9[s1] ^ _M14[s2] ^ _M11[s3]
+        state[3][c] = _M11[s0] ^ _M13[s1] ^ _M9[s2] ^ _M14[s3]
 
 
 def _add_round_key(state: list[list[int]], round_key: bytes) -> None:
