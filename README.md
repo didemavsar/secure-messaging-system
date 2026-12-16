@@ -7,6 +7,7 @@ Bu proje 1 sunucu ve birden fazla istemciden oluşan bir mesajlaşma ve dosya ak
 Desteklenen veri türleri ve özellikler:
 - Klavyeden yazılan metin ve bilgisayardan seçilen PDF dosyası gönderimi
 - Grup oluşturma, gruba kişi ekleme ve grup içi metin/PDF mesajlaşma
+- Sunucuda merkezi SQLite mesaj veritabanı: çevrim dışı kullanıcıya gelen mesajlar saklanır, kullanıcı bağlanınca son mesajlarla birlikte geri getirilir
 - **Güvensiz Mod (`insecure`):** Metin ve PDF dosyaları şifrelenmeden gönderilir; Wireshark üzerinden içerik açıkça okunur.
 - **Güvenli Mod (`secure`):** RSA-2048, Diffie-Hellman (2048-bit), ECC (ECDH) ve Kyber (ML-KEM-768) ile istemci-sunucu arası AES-128 anahtar paylaşımı; sunucu gelen şifreli veriyi çözer, işler/kaydeder ve alıcı istemcinin kendi AES-128 anahtarıyla yeniden şifreleyerek iletir.
 
@@ -20,6 +21,7 @@ secure-messaging-system/
 │   ├── protocol.py
 │   ├── security.py
 │   ├── storage.py
+│   ├── message_store.py
 │   ├── relay_server.py
 │   ├── main.py
 │   └── received_files/
@@ -33,6 +35,7 @@ secure-messaging-system/
 ├── tests/
 │   ├── test_insecure_server.py
 │   ├── test_groups.py
+│   ├── test_message_store.py
 │   └── test_secure_server.py
 ├── requirements.txt
 ├── .gitignore
@@ -98,6 +101,7 @@ Her TCP çerçevesi şu yapıdadır:
 - `LIST_CLIENTS` / `PING`: Bağlı istemci listesi ve bağlantı kontrolü
 - `TEXT`: Birebir metin mesajı (`target`, gövdede metin)
 - `FILE_START` / `FILE_CHUNK` / `FILE_END` / `PDF`: Birebir PDF dosya aktarımı
+- `HISTORY`: Sunucu veritabanındaki mesaj geçmişini ister (bkz. Mesaj Veritabanı)
 - `ACK` / `ERROR`: Sunucu onay ve hata yanıtları
 
 ### Grup Mesajları
@@ -106,6 +110,16 @@ Her TCP çerçevesi şu yapıdadır:
 - `LIST_GROUPS`: Kullanıcının üyesi olduğu grupları listeler.
 - `GROUP_TEXT`: `group_id` hedefleyerek grup içi metin gönderir.
 - `GROUP_FILE_START` / `GROUP_FILE_CHUNK` / `GROUP_FILE_END` / `GROUP_PDF`: `group_id` hedefleyerek grup içi PDF gönderir.
+
+### Mesaj Veritabanı (SQLite)
+Sunucu metin mesajlarını `server/messages.sqlite3` dosyasında tutar (`--db` ile değiştirilebilir). PDF'ler bu veritabanına yazılmaz.
+
+- Her mesaj, konuşmadaki her kullanıcı için ayrı bir satır olarak kaydedilir.
+- Kullanıcı başına, teslim edilmiş mesajlardan yalnızca **son 10** tanesi tutulur; daha eskileri silinir (`--history-limit`).
+- Alıcı çevrim dışıyken gelen mesajların **hepsi** tutulur (10'dan fazla olsa bile). Hiç kayıt olmamış bir kullanıcıya gönderilen mesaj için `NO_TARGET_CLIENT` hatası döner.
+- Kullanıcı bağlanıp `HISTORY` gönderdiğinde (güvenli modda anahtar değişiminden sonra) çevrim dışıyken gelen mesajların hepsi ve onlardan önceki son 10 mesaj gelir. Ardından bu mesajlar teslim edilmiş sayılır ve yine yalnızca son 10 tanesi kalır.
+- Yanıt, `ACK` başlığı (`action:"HISTORY"`, `count`, `unread`) ve gövdede `{"messages":[...]}` JSON'undan oluşur. Güvenli modda gövde, kullanıcının AES-128 anahtarıyla şifrelenir.
+- Çevrim dışı alıcıya giden `TEXT`/`GROUP_TEXT` için `ACK` içinde `stored_for` listesi döner.
 
 ### Güvenli Mod Anahtar Değişimi ve Şifreleme
 1. İstemci → Sunucu: `{"type":"KEY_EXCHANGE_INIT","algorithm":"RSA-2048|DH-2048|ECDH|ML-KEM-768","size":0}`
