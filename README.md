@@ -120,4 +120,4 @@ Her TCP çerçevesi şu yapıdadır:
 | :--- | :--- | :--- |
 | Didem Avşar | Sunucu tarafı (Güvensiz/Güvenli mod TCP sunucu, grup yönetimi, anahtar değişimi ve yeniden şifreleme) | `server/` |
 | Derya Yolcu | İstemci tarafı (`client1`, `client2` arayüzü ve sunucu iletişimi) | `client/` |
-| Grup Üyesi 3 | Kripto modülleri (Manuel AES, karşılaştırmalı ölçümler), Wireshark ve rapor | `crypto/`, `wireshark/`, `report/` |
+| Elif Öztürk (@elifneva) | Kripto modülleri (Manuel AES, karşılaştırmalı ölçümler), Wireshark ve rapor | `crypto/`, `wireshark/`, `report/` |
