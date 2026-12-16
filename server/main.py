@@ -7,7 +7,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from server.config import ServerConfig
-from server.relay_server import InsecureRelayServer
+from server.relay_server import RelayServer
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -27,18 +27,13 @@ def main(argv: list[str] | None = None) -> int:
         datefmt="%H:%M:%S",
     )
     args = parse_args(argv)
-
-    if args.mode == "secure":
-        logging.error("Güvenli mod henüz eklenmedi. '--mode insecure' ile çalıştırın.")
-        return 2
-
     config = ServerConfig(
         host=args.host,
         port=args.port,
         mode=args.mode,
         received_dir=args.received_dir,
     )
-    server = InsecureRelayServer(config)
+    server = RelayServer(config)
     server.serve_forever()
     return 0
 

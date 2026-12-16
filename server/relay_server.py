@@ -1,3 +1,4 @@
+import base64
 from dataclasses import dataclass, field
 import logging
 import socket
@@ -5,13 +6,23 @@ import threading
 from typing import Any
 
 from server.config import ServerConfig
+from server.groups import GroupError, GroupManager
 from server.protocol import (
     MessageType,
     ProtocolError,
+    encode_frame,
     make_ack,
     make_error,
     read_frame,
     send_frame,
+)
+from server.security import (
+    PendingKeyExchange,
+    SecurityError,
+    aes128_decrypt,
+    aes128_encrypt,
+    finish_server_key_exchange,
+    start_server_key_exchange,
 )
 from server.storage import FileStorageManager
 
@@ -25,18 +36,30 @@ class ClientSession:
     sock: socket.socket
     addr: tuple[str, int]
     send_lock: threading.Lock = field(default_factory=threading.Lock)
+    aes_key: bytes | None = None
+    kex_algorithm: str | None = None
+    pending_kex: PendingKeyExchange | None = None
 
 
-class InsecureRelayServer:
+class RelayServer:
     def __init__(self, config: ServerConfig | None = None) -> None:
         self.config = config or ServerConfig()
         self.storage = FileStorageManager(self.config.received_dir)
+        self.groups = GroupManager()
         self._clients: dict[str, ClientSession] = {}
         self._clients_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
         self._threads: list[threading.Thread] = []
         self._anon_counter = 0
+
+    @property
+    def is_secure(self) -> bool:
+        return self.config.mode == "secure"
+
+    @property
+    def mode_label(self) -> str:
+        return "GÜVENLİ MOD" if self.is_secure else "GÜVENSİZ MOD"
 
     @property
     def port(self) -> int:
@@ -61,7 +84,8 @@ class InsecureRelayServer:
         accept_thread.start()
         self._threads.append(accept_thread)
         logger.info(
-            "[GÜVENSİZ MOD] Sunucu dinlemede -> %s:%s (kayıt klasörü: %s)",
+            "[%s] Sunucu dinlemede -> %s:%s (kayıt klasörü: %s)",
+            self.mode_label,
             self.config.host,
             self.port,
             self.config.received_dir,
@@ -100,6 +124,10 @@ class InsecureRelayServer:
     def connected_client_ids(self) -> list[str]:
         with self._clients_lock:
             return sorted(self._clients.keys())
+
+    def _get_session(self, client_id: str) -> ClientSession | None:
+        with self._clients_lock:
+            return self._clients.get(client_id)
 
     def _accept_loop(self) -> None:
         assert self._server_sock is not None
@@ -178,17 +206,98 @@ class InsecureRelayServer:
         except OSError:
             pass
 
+    def _prepare_outgoing_payload(
+        self,
+        dest: ClientSession,
+        base_header: dict[str, Any],
+        plaintext_payload: bytes,
+    ) -> tuple[dict[str, Any], bytes]:
+        out_header = dict(base_header)
+        if not self.is_secure:
+            out_header["mode"] = "INSECURE"
+            return out_header, plaintext_payload
+
+        assert dest.aes_key is not None
+        iv, ciphertext = aes128_encrypt(dest.aes_key, plaintext_payload)
+        out_header["mode"] = "SECURE"
+        out_header["iv"] = base64.b64encode(iv).decode("ascii")
+        return out_header, ciphertext
+
     def _relay_to_targets(
         self,
         targets: list[ClientSession],
         header: dict[str, Any],
-        payload: bytes,
+        plaintext_payload: bytes,
+        encrypt_payload: bool = False,
     ) -> list[str]:
         relayed_to: list[str] = []
         for dest in targets:
-            send_frame(dest.sock, dest.send_lock, header, payload)
+            if encrypt_payload:
+                out_header, out_payload = self._prepare_outgoing_payload(
+                    dest,
+                    header,
+                    plaintext_payload,
+                )
+            else:
+                out_header = dict(header)
+                out_header["mode"] = "SECURE" if self.is_secure else "INSECURE"
+                out_payload = plaintext_payload
+            send_frame(dest.sock, dest.send_lock, out_header, out_payload)
             relayed_to.append(dest.client_id)
         return relayed_to
+
+    def _decode_incoming_payload(
+        self,
+        session: ClientSession,
+        header: dict[str, Any],
+        payload: bytes,
+    ) -> bytes | None:
+        msg_id = header.get("msg_id")
+        if not self.is_secure:
+            return payload
+
+        if session.aes_key is None:
+            self._send_error(
+                session,
+                "KEY_EXCHANGE_REQUIRED",
+                "Güvenli modda veri göndermeden önce anahtar değişimi yapmalısınız.",
+                msg_id=msg_id,
+            )
+            return None
+
+        iv_b64 = header.get("iv")
+        if not isinstance(iv_b64, str) or not iv_b64:
+            self._send_error(session, "INVALID_IV", "Şifreli pakette 'iv' alanı zorunludur.", msg_id=msg_id)
+            return None
+
+        try:
+            iv = base64.b64decode(iv_b64.encode("ascii"))
+            return aes128_decrypt(session.aes_key, iv, payload)
+        except SecurityError as exc:
+            self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+            return None
+        except Exception as exc:
+            self._send_error(session, "INVALID_IV", f"IV çözülemedi: {exc}", msg_id=msg_id)
+            return None
+
+    def _ensure_targets_ready(
+        self,
+        session: ClientSession,
+        targets: list[ClientSession],
+        msg_id: str | None,
+    ) -> bool:
+        if not self.is_secure:
+            return True
+        missing_kex = [t.client_id for t in targets if t.aes_key is None]
+        if missing_kex:
+            self._send_error(
+                session,
+                "TARGET_KEY_EXCHANGE_REQUIRED",
+                f"Hedef istemci henüz anahtar değişimini tamamlamadı: {', '.join(missing_kex)}",
+                msg_id=msg_id,
+            )
+            return False
+        return True
 
     def _handle_client(self, client_sock: socket.socket, addr: tuple[str, int]) -> None:
         session = ClientSession(
@@ -247,6 +356,7 @@ class InsecureRelayServer:
                     MessageType.REGISTER,
                     msg_id=msg_id,
                     client_id=cid,
+                    mode=self.config.mode,
                     connected_clients=self.connected_client_ids(),
                 ),
             )
@@ -272,24 +382,72 @@ class InsecureRelayServer:
             )
             return
 
+        if msg_type == MessageType.KEY_EXCHANGE_INIT:
+            self._handle_kex_init(session, header)
+            return
+
+        if msg_type == MessageType.KEY_EXCHANGE_FINISH:
+            self._handle_kex_finish(session, header, payload)
+            return
+
+        if msg_type == MessageType.CREATE_GROUP:
+            self._handle_create_group(session, header)
+            return
+
+        if msg_type == MessageType.ADD_MEMBER:
+            self._handle_add_member(session, header)
+            return
+
+        if msg_type == MessageType.LIST_GROUPS:
+            send_frame(
+                session.sock,
+                session.send_lock,
+                make_ack(
+                    MessageType.LIST_GROUPS,
+                    msg_id=msg_id,
+                    groups=self.groups.list_groups_for_user(session.client_id),
+                ),
+            )
+            return
+
         if msg_type == MessageType.TEXT:
-            self._handle_text(session, header, payload)
+            self._handle_text(session, header, payload, is_group=False)
+            return
+
+        if msg_type == MessageType.GROUP_TEXT:
+            self._handle_text(session, header, payload, is_group=True)
             return
 
         if msg_type == MessageType.FILE_START:
-            self._handle_file_start(session, header)
+            self._handle_file_start(session, header, is_group=False)
+            return
+
+        if msg_type == MessageType.GROUP_FILE_START:
+            self._handle_file_start(session, header, is_group=True)
             return
 
         if msg_type == MessageType.FILE_CHUNK:
-            self._handle_file_chunk(session, header, payload)
+            self._handle_file_chunk(session, header, payload, is_group=False)
+            return
+
+        if msg_type == MessageType.GROUP_FILE_CHUNK:
+            self._handle_file_chunk(session, header, payload, is_group=True)
             return
 
         if msg_type == MessageType.FILE_END:
-            self._handle_file_end(session, header)
+            self._handle_file_end(session, header, is_group=False)
+            return
+
+        if msg_type == MessageType.GROUP_FILE_END:
+            self._handle_file_end(session, header, is_group=True)
             return
 
         if msg_type == MessageType.PDF:
-            self._handle_single_pdf(session, header, payload)
+            self._handle_single_pdf(session, header, payload, is_group=False)
+            return
+
+        if msg_type == MessageType.GROUP_PDF:
+            self._handle_single_pdf(session, header, payload, is_group=True)
             return
 
         self._send_error(
@@ -299,13 +457,179 @@ class InsecureRelayServer:
             msg_id=msg_id,
         )
 
+    def _handle_kex_init(self, session: ClientSession, header: dict[str, Any]) -> None:
+        msg_id = header.get("msg_id")
+        algorithm = str(header.get("algorithm") or "")
+        try:
+            pending = start_server_key_exchange(algorithm)
+        except SecurityError as exc:
+            self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+            return
+
+        challenge_header: dict[str, Any] = {
+            "type": MessageType.KEY_EXCHANGE_CHALLENGE,
+            "keygen_ms": pending.keygen_ms,
+            **pending.challenge_fields,
+        }
+        if msg_id is not None:
+            challenge_header["msg_id"] = msg_id
+
+        challenge_bytes = encode_frame(challenge_header)
+        pending.challenge_bytes = len(challenge_bytes)
+        session.pending_kex = pending
+        with session.send_lock:
+            session.sock.sendall(challenge_bytes)
+
+    def _handle_kex_finish(
+        self,
+        session: ClientSession,
+        header: dict[str, Any],
+        payload: bytes,
+    ) -> None:
+        msg_id = header.get("msg_id")
+        if session.pending_kex is None:
+            self._send_error(
+                session,
+                "NO_ACTIVE_KEX",
+                "Önce KEY_EXCHANGE_INIT gönderilmelidir.",
+                msg_id=msg_id,
+            )
+            return
+
+        finish_bytes = len(encode_frame(header, payload))
+        try:
+            aes_key, metrics = finish_server_key_exchange(
+                session.pending_kex,
+                header,
+                finish_bytes,
+            )
+        except SecurityError as exc:
+            session.pending_kex = None
+            self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+            return
+
+        session.aes_key = aes_key
+        session.kex_algorithm = str(metrics["algorithm"])
+        session.pending_kex = None
+        logger.info(
+            "[GÜVENLİ MOD] Anahtar değişimi tamamlandı (%s, %s): keygen=%.3f ms, toplam=%.3f ms, %s byte",
+            session.client_id,
+            metrics["algorithm"],
+            metrics["keygen_ms"],
+            metrics["exchange_ms"],
+            metrics["packet_bytes"],
+        )
+        send_frame(
+            session.sock,
+            session.send_lock,
+            make_ack("KEY_EXCHANGE", msg_id=msg_id, **metrics),
+        )
+
+    def _handle_create_group(self, session: ClientSession, header: dict[str, Any]) -> None:
+        msg_id = header.get("msg_id")
+        group_name = str(header.get("group_name") or "")
+        try:
+            group = self.groups.create_group(group_name, session.client_id)
+        except GroupError as exc:
+            self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+            return
+
+        logger.info(
+            "[%s] Grup oluşturuldu: %s (%s) -> kurucu=%s",
+            self.mode_label,
+            group.group_name,
+            group.group_id,
+            session.client_id,
+        )
+        send_frame(
+            session.sock,
+            session.send_lock,
+            make_ack(MessageType.CREATE_GROUP, msg_id=msg_id, **group.to_dict()),
+        )
+
+    def _handle_add_member(self, session: ClientSession, header: dict[str, Any]) -> None:
+        msg_id = header.get("msg_id")
+        group_id = str(header.get("group_id") or "")
+        member_id = str(header.get("member_id") or header.get("username") or "").strip()
+
+        member_session = self._get_session(member_id) if member_id else None
+        if member_session is None:
+            self._send_error(
+                session,
+                "USER_NOT_FOUND",
+                f"Eklenecek kullanıcı bağlı değil veya bulunamadı: {member_id}",
+                msg_id=msg_id,
+            )
+            return
+
+        try:
+            group = self.groups.add_member(group_id, session.client_id, member_id)
+        except GroupError as exc:
+            self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+            return
+
+        logger.info(
+            "[%s] Gruba üye eklendi: %s (%s) <- %s (ekleyen: %s)",
+            self.mode_label,
+            group.group_name,
+            group.group_id,
+            member_id,
+            session.client_id,
+        )
+        send_frame(
+            session.sock,
+            session.send_lock,
+            make_ack(
+                MessageType.ADD_MEMBER,
+                msg_id=msg_id,
+                member_id=member_id,
+                **group.to_dict(),
+            ),
+        )
+
+        notify_header = {
+            "type": MessageType.GROUP_NOTIFY,
+            "event": "MEMBER_ADDED",
+            "added_by": session.client_id,
+            "member_id": member_id,
+            **group.to_dict(),
+        }
+        for uid in group.members:
+            if uid == session.client_id:
+                continue
+            target_sess = self._get_session(uid)
+            if target_sess is not None:
+                send_frame(target_sess.sock, target_sess.send_lock, notify_header)
+
     def _require_targets(
         self,
         session: ClientSession,
         header: dict[str, Any],
-    ) -> list[ClientSession] | None:
-        target = header.get("target")
+        is_group: bool,
+    ) -> tuple[list[ClientSession], str | None] | None:
         msg_id = header.get("msg_id")
+        if is_group:
+            group_id = str(header.get("group_id") or "")
+            try:
+                other_ids = self.groups.other_members(group_id, session.client_id)
+            except GroupError as exc:
+                self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+                return None
+
+            targets = [s for uid in other_ids if (s := self._get_session(uid)) is not None]
+            if not targets:
+                self._send_error(
+                    session,
+                    "NO_TARGET_CLIENT",
+                    f"Grupta mesajı alacak başka çevrim içi üye yok: {group_id}",
+                    msg_id=msg_id,
+                )
+                return None
+            if not self._ensure_targets_ready(session, targets, msg_id):
+                return None
+            return targets, group_id
+
+        target = header.get("target")
         targets = self._resolve_targets(session.client_id, target)
         if not targets:
             detail = (
@@ -315,37 +639,68 @@ class InsecureRelayServer:
             )
             self._send_error(session, "NO_TARGET_CLIENT", detail, msg_id=msg_id)
             return None
-        return targets
+        if not self._ensure_targets_ready(session, targets, msg_id):
+            return None
+        return targets, None
 
     def _handle_text(
         self,
         session: ClientSession,
         header: dict[str, Any],
         payload: bytes,
+        is_group: bool,
     ) -> None:
         msg_id = header.get("msg_id")
+        plaintext_bytes = self._decode_incoming_payload(session, header, payload)
+        if plaintext_bytes is None:
+            return
+
         try:
-            text = payload.decode("utf-8")
+            text = plaintext_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:
             self._send_error(session, "INVALID_UTF8", f"Metin UTF-8 değil: {exc}", msg_id=msg_id)
             return
 
-        targets = self._require_targets(session, header)
-        if targets is None:
+        resolved = self._require_targets(session, header, is_group=is_group)
+        if resolved is None:
             return
+        targets, group_id = resolved
 
         relay_header = dict(header)
-        relay_header["mode"] = "INSECURE"
         relay_header["sender"] = session.client_id
-
         target_names = ", ".join(t.client_id for t in targets)
-        logger.info("[GÜVENSİZ MOD] [%s -> %s] METİN: %s", session.client_id, target_names, text)
 
-        relayed_to = self._relay_to_targets(targets, relay_header, payload)
+        if is_group and group_id is not None:
+            logger.info(
+                "[%s] [Grup:%s] [%s -> %s] METİN: %s",
+                self.mode_label,
+                group_id,
+                session.client_id,
+                target_names,
+                text,
+            )
+        else:
+            logger.info(
+                "[%s] [%s -> %s] METİN: %s",
+                self.mode_label,
+                session.client_id,
+                target_names,
+                text,
+            )
+
+        relayed_to = self._relay_to_targets(
+            targets,
+            relay_header,
+            plaintext_bytes,
+            encrypt_payload=self.is_secure,
+        )
+        ack_extra: dict[str, Any] = {"relayed_to": relayed_to}
+        if group_id is not None:
+            ack_extra["group_id"] = group_id
         send_frame(
             session.sock,
             session.send_lock,
-            make_ack(MessageType.TEXT, msg_id=msg_id, relayed_to=relayed_to),
+            make_ack(header["type"], msg_id=msg_id, **ack_extra),
         )
 
     def _transfer_key(self, session: ClientSession, header: dict[str, Any]) -> str:
@@ -353,8 +708,22 @@ class InsecureRelayServer:
         msg_id = str(header.get("msg_id") or filename)
         return f"{session.client_id}:{msg_id}"
 
-    def _handle_file_start(self, session: ClientSession, header: dict[str, Any]) -> None:
+    def _handle_file_start(
+        self,
+        session: ClientSession,
+        header: dict[str, Any],
+        is_group: bool,
+    ) -> None:
         msg_id = header.get("msg_id")
+        if self.is_secure and session.aes_key is None:
+            self._send_error(
+                session,
+                "KEY_EXCHANGE_REQUIRED",
+                "Güvenli modda dosya göndermeden önce anahtar değişimi yapmalısınız.",
+                msg_id=msg_id,
+            )
+            return
+
         filename = str(header.get("filename") or "document.pdf")
         if not filename.lower().endswith(".pdf"):
             self._send_error(
@@ -365,9 +734,10 @@ class InsecureRelayServer:
             )
             return
 
-        targets = self._require_targets(session, header)
-        if targets is None:
+        resolved = self._require_targets(session, header, is_group=is_group)
+        if resolved is None:
             return
+        targets, group_id = resolved
 
         expected_size = header.get("total_size")
         if expected_size is not None and (
@@ -383,7 +753,7 @@ class InsecureRelayServer:
             self.storage.start_transfer(
                 transfer_id=transfer_id,
                 sender=session.client_id,
-                target=header.get("target"),
+                target=group_id or header.get("target"),
                 filename=filename,
                 expected_size=expected_size,
             )
@@ -392,11 +762,11 @@ class InsecureRelayServer:
             return
 
         relay_header = dict(header)
-        relay_header["mode"] = "INSECURE"
         relay_header["sender"] = session.client_id
-        self._relay_to_targets(targets, relay_header, b"")
+        self._relay_to_targets(targets, relay_header, b"", encrypt_payload=False)
         logger.info(
-            "[GÜVENSİZ MOD] PDF aktarımı başladı: %s -> %s (%s)",
+            "[%s] PDF aktarımı başladı: %s -> %s (%s)",
+            self.mode_label,
             session.client_id,
             ", ".join(t.client_id for t in targets),
             filename,
@@ -407,26 +777,42 @@ class InsecureRelayServer:
         session: ClientSession,
         header: dict[str, Any],
         payload: bytes,
+        is_group: bool,
     ) -> None:
         msg_id = header.get("msg_id")
         transfer_id = self._transfer_key(session, header)
+        plaintext_chunk = self._decode_incoming_payload(session, header, payload)
+        if plaintext_chunk is None:
+            self.storage.abort_transfer(transfer_id)
+            return
+
         try:
-            self.storage.write_chunk(transfer_id, payload)
+            self.storage.write_chunk(transfer_id, plaintext_chunk)
         except KeyError as exc:
             self._send_error(session, "NO_ACTIVE_TRANSFER", str(exc), msg_id=msg_id)
             return
 
-        targets = self._require_targets(session, header)
-        if targets is None:
+        resolved = self._require_targets(session, header, is_group=is_group)
+        if resolved is None:
             self.storage.abort_transfer(transfer_id)
             return
+        targets, _ = resolved
 
         relay_header = dict(header)
-        relay_header["mode"] = "INSECURE"
         relay_header["sender"] = session.client_id
-        self._relay_to_targets(targets, relay_header, payload)
+        self._relay_to_targets(
+            targets,
+            relay_header,
+            plaintext_chunk,
+            encrypt_payload=self.is_secure,
+        )
 
-    def _handle_file_end(self, session: ClientSession, header: dict[str, Any]) -> None:
+    def _handle_file_end(
+        self,
+        session: ClientSession,
+        header: dict[str, Any],
+        is_group: bool,
+    ) -> None:
         msg_id = header.get("msg_id")
         transfer_id = self._transfer_key(session, header)
         expected_size = header.get("total_size")
@@ -442,30 +828,29 @@ class InsecureRelayServer:
             self._send_error(session, "TRANSFER_ERROR", str(exc), msg_id=msg_id)
             return
 
-        targets = self._require_targets(session, header)
-        if targets is None:
+        resolved = self._require_targets(session, header, is_group=is_group)
+        if resolved is None:
             return
+        targets, group_id = resolved
 
         relay_header = dict(header)
-        relay_header["mode"] = "INSECURE"
         relay_header["sender"] = session.client_id
-        relayed_to = self._relay_to_targets(targets, relay_header, b"")
+        relayed_to = self._relay_to_targets(targets, relay_header, b"", encrypt_payload=False)
 
         logger.info(
-            "[GÜVENSİZ MOD] PDF kaydedildi ve iletildi: %s (%s byte) -> %s",
+            "[%s] PDF kaydedildi ve iletildi: %s (%s byte) -> %s",
+            self.mode_label,
             saved_info["saved_as"],
             saved_info["bytes_received"],
             ", ".join(relayed_to),
         )
+        ack_extra: dict[str, Any] = {"relayed_to": relayed_to, **saved_info}
+        if group_id is not None:
+            ack_extra["group_id"] = group_id
         send_frame(
             session.sock,
             session.send_lock,
-            make_ack(
-                MessageType.FILE_END,
-                msg_id=msg_id,
-                relayed_to=relayed_to,
-                **saved_info,
-            ),
+            make_ack(header["type"], msg_id=msg_id, **ack_extra),
         )
 
     def _handle_single_pdf(
@@ -473,8 +858,13 @@ class InsecureRelayServer:
         session: ClientSession,
         header: dict[str, Any],
         payload: bytes,
+        is_group: bool,
     ) -> None:
         msg_id = header.get("msg_id")
+        plaintext_pdf = self._decode_incoming_payload(session, header, payload)
+        if plaintext_pdf is None:
+            return
+
         filename = str(header.get("filename") or "document.pdf")
         if not filename.lower().endswith(".pdf"):
             self._send_error(
@@ -485,29 +875,36 @@ class InsecureRelayServer:
             )
             return
 
-        targets = self._require_targets(session, header)
-        if targets is None:
+        resolved = self._require_targets(session, header, is_group=is_group)
+        if resolved is None:
             return
+        targets, group_id = resolved
 
-        saved_info = self.storage.save_single_pdf(session.client_id, filename, payload)
+        saved_info = self.storage.save_single_pdf(session.client_id, filename, plaintext_pdf)
         relay_header = dict(header)
-        relay_header["mode"] = "INSECURE"
         relay_header["sender"] = session.client_id
-        relayed_to = self._relay_to_targets(targets, relay_header, payload)
+        relayed_to = self._relay_to_targets(
+            targets,
+            relay_header,
+            plaintext_pdf,
+            encrypt_payload=self.is_secure,
+        )
 
         logger.info(
-            "[GÜVENSİZ MOD] PDF kaydedildi ve iletildi: %s (%s byte) -> %s",
+            "[%s] PDF kaydedildi ve iletildi: %s (%s byte) -> %s",
+            self.mode_label,
             saved_info["saved_as"],
             saved_info["bytes_received"],
             ", ".join(relayed_to),
         )
+        ack_extra: dict[str, Any] = {"relayed_to": relayed_to, **saved_info}
+        if group_id is not None:
+            ack_extra["group_id"] = group_id
         send_frame(
             session.sock,
             session.send_lock,
-            make_ack(
-                MessageType.PDF,
-                msg_id=msg_id,
-                relayed_to=relayed_to,
-                **saved_info,
-            ),
+            make_ack(header["type"], msg_id=msg_id, **ack_extra),
         )
+
+
+InsecureRelayServer = RelayServer
