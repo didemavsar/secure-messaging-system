@@ -1,14 +1,15 @@
 import base64
 from dataclasses import dataclass, field
 import hashlib
-import os
+# import os
 import secrets
 import time
 from typing import Any
 
-from cryptography.hazmat.primitives import hashes, padding as sym_padding, serialization
+from cryptography.hazmat.primitives import hashes, serialization
+# from cryptography.hazmat.primitives import padding as sym_padding
 from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_padding, rsa
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+# from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from kyber_py.ml_kem import ML_KEM_768
 
 from server.protocol import KeyExchangeAlgorithm
@@ -49,13 +50,18 @@ def key_fingerprint(aes_key: bytes) -> str:
 def aes128_encrypt(aes_key: bytes, plaintext: bytes) -> tuple[bytes, bytes]:
     if len(aes_key) != 16:
         raise SecurityError("INVALID_AES_KEY", "AES-128 anahtarı 16 byte olmalıdır.")
-    iv = os.urandom(16)
-    padder = sym_padding.PKCS7(128).padder()
-    padded = padder.update(plaintext) + padder.finalize()
-    cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
-    encryptor = cipher.encryptor()
-    ciphertext = encryptor.update(padded) + encryptor.finalize()
-    return iv, ciphertext
+    # crypto.__init__ de server.security yüklediğinden yerel import kullanılır.
+    from crypto.manual_aes import aes128_cbc_encrypt
+
+    # Eski kütüphane sürümü (karşılaştırma için crypto/compare_aes.py).
+    # iv = os.urandom(16)
+    # padder = sym_padding.PKCS7(128).padder()
+    # padded = padder.update(plaintext) + padder.finalize()
+    # cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
+    # encryptor = cipher.encryptor()
+    # ciphertext = encryptor.update(padded) + encryptor.finalize()
+    # return iv, ciphertext
+    return aes128_cbc_encrypt(aes_key, plaintext)
 
 
 def aes128_decrypt(aes_key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
@@ -63,12 +69,15 @@ def aes128_decrypt(aes_key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
         raise SecurityError("INVALID_AES_KEY", "AES-128 anahtarı 16 byte olmalıdır.")
     if len(iv) != 16:
         raise SecurityError("INVALID_IV", "IV uzunluğu 16 byte olmalıdır.")
+    from crypto.manual_aes import aes128_cbc_decrypt
+
     try:
-        cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
-        decryptor = cipher.decryptor()
-        padded = decryptor.update(ciphertext) + decryptor.finalize()
-        unpadder = sym_padding.PKCS7(128).unpadder()
-        return unpadder.update(padded) + unpadder.finalize()
+        # cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
+        # decryptor = cipher.decryptor()
+        # padded = decryptor.update(ciphertext) + decryptor.finalize()
+        # unpadder = sym_padding.PKCS7(128).unpadder()
+        # return unpadder.update(padded) + unpadder.finalize()
+        return aes128_cbc_decrypt(aes_key, iv, ciphertext)
     except ValueError as exc:
         raise SecurityError("DECRYPTION_FAILED", f"AES-128 çözme hatası: {exc}") from exc
 
