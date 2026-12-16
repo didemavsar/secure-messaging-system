@@ -35,6 +35,45 @@ class GuiTest(unittest.TestCase):
     def test_groups_insecure(self):
         self.check_groups("insecure")
 
+    def test_offline_history_insecure(self):
+        self.check_offline_history("insecure")
+
+    def test_offline_history_secure(self):
+        self.check_offline_history("secure")
+
+    def check_offline_history(self, mode):
+        self.setup_clients(mode, ("Ada", "Ece"))
+        a, b = self.windows
+        a.commands.put("list")
+        self.wait_for(lambda: a.people.count() == 1)
+        a.people.setCurrentRow(0)
+        self.wait_for(a.submit.isEnabled)
+        a.input.setText("Görüşürüz")
+        a.submit.click()
+        self.wait_for(lambda: "İletildi" in a.history["Ece"][-1][3])
+        b.close()
+        self.wait_for(lambda: "Ece" not in self.server.connected_client_ids())
+        a.commands.put("list")
+        self.wait_for(lambda: "Ece" not in a.online)
+        # Alıcı çevrim dışıyken yazmak mümkün, PDF değil.
+        self.assertTrue(a.submit.isEnabled())
+        self.assertFalse(a.pdf.isEnabled())
+        for i in range(12):
+            a.input.setText(f"çevrim dışı {i}")
+            a.submit.click()
+        self.wait_for(lambda: all("saklandı" in e[3] for e in a.history["Ece"][1:]))
+        new = self.connect_client("Ece", mode)
+        self.wait_for(lambda: len(new.history["Ada"]) == 13)
+        bodies = [entry[1] for entry in new.history["Ada"]]
+        self.assertEqual(bodies, ["Görüşürüz"] + [f"çevrim dışı {i}" for i in range(12)])
+        self.assertEqual(new.unread["Ada"], 12)
+        self.assertEqual(new.history["Ada"][0][0], "Ada")
+        self.assertIn("Çevrim dışıyken", new.history["Ada"][-1][3])
+        new.people.setCurrentRow(0)
+        self.wait_for(lambda: "çevrim dışı 11" in
+                      [x.text() for x in new.scroll.widget().findChildren(QLabel)])
+        self.assertEqual(new.unread["Ada"], 0)
+
     def check_groups(self, mode):
         root = self.setup_clients(mode, ("Ada", "Ece", "Zeynep", "Umut"))
         a, b, c, outsider = self.windows
