@@ -1,6 +1,8 @@
 from datetime import datetime
 
 from server.protocol import MessageType
+from .file_manager import FileManager
+from .direct import addressed_to
 
 
 def chat_line(sender, text):
@@ -12,19 +14,36 @@ class MessageHandler:
         self.username = None
         self.target = None
         self.pending = {}
+        self.files = FileManager()
 
     def request(self, connection, action, payload=b"", **fields):
         """Yanıt geldiğinde kimliği, işlemi ve hedefi karşılaştırmak için sakla."""
         msg_id = connection.send(action, payload, **fields)
         self.pending[msg_id] = (action, fields)
 
+    def handle_packet(self, header, payload):
+        """Ağdan gelen içerikleri yalnızca kayıtlı alıcıya teslim et."""
+        if not self.username and header["type"] not in (MessageType.ACK, MessageType.ERROR):
+            return None
+        return self.handle(header, payload)
+
     def handle(self, header, payload):
         """Gelen paketi işle ve arayüzde gösterilecek metni döndür."""
         kind = header["type"]
         if kind == MessageType.TEXT:
-            return chat_line(header["sender"], payload.decode("utf-8"))
+            # Kayıtlı oturum dışında eski, adressiz metinler de biçimlendirilebilir.
+            if self.username is not None or "target" in header or "group_id" in header:
+                if not addressed_to(header, self.username):
+                    return None
+            return chat_line(header["sender"], payload.decode("utf-8", "replace"))
+        if kind in (MessageType.FILE_START, MessageType.FILE_CHUNK, MessageType.FILE_END):
+            if not addressed_to(header, self.username):
+                return None
+            return self.files.receive(header, payload)
+        if kind in (MessageType.ACK, MessageType.ERROR) and self.files.matches(header):
+            return self.files.reply(header)
         if kind not in (MessageType.ACK, MessageType.ERROR):
-            return "[BİLGİ] Yalnızca metin mesajları destekleniyor."
+            return "[BİLGİ] Desteklenmeyen paket."
 
         msg_id = header.get("msg_id")
         if kind == MessageType.ERROR:
