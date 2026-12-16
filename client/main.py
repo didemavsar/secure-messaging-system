@@ -1,7 +1,8 @@
 import threading
 from queue import Empty, Queue
 
-from server.protocol import MessageType
+from crypto.key_exchange import SUPPORTED_KEX_ALGORITHMS
+from server.protocol import KeyExchangeAlgorithm, MessageType
 from .connection import Connection
 from .message_handler import MessageHandler, chat_line
 
@@ -9,9 +10,32 @@ from .message_handler import MessageHandler, chat_line
 HELP = """/list     Çevrim içi kullanıcıları yenile
 /to Ayse  Alıcı seç veya değiştir
 /pdf yol  Seçili alıcıya PDF gönder (örnek: /pdf "ders notu.pdf")
+/kex ad   Anahtar dağıtımı yöntemini değiştir (ECDH, DH-2048, RSA-2048, ML-KEM-768)
 /help     Komutları göster
 /exit     Çık
 Alıcı seçtikten sonra mesajını yazıp Enter'a bas."""
+
+_KEX_CHOICES = {
+    "1": KeyExchangeAlgorithm.ECDH,
+    "ecdh": KeyExchangeAlgorithm.ECDH,
+    "ecc": KeyExchangeAlgorithm.ECDH,
+    "2": KeyExchangeAlgorithm.DH_2048,
+    "dh": KeyExchangeAlgorithm.DH_2048,
+    "dh-2048": KeyExchangeAlgorithm.DH_2048,
+    "3": KeyExchangeAlgorithm.RSA_2048,
+    "rsa": KeyExchangeAlgorithm.RSA_2048,
+    "rsa-2048": KeyExchangeAlgorithm.RSA_2048,
+    "4": KeyExchangeAlgorithm.ML_KEM_768,
+    "kyber": KeyExchangeAlgorithm.ML_KEM_768,
+    "ml-kem-768": KeyExchangeAlgorithm.ML_KEM_768,
+}
+
+
+def parse_kex_choice(raw):
+    value = raw.strip()
+    if not value:
+        return KeyExchangeAlgorithm.ECDH
+    return _KEX_CHOICES.get(value.lower())
 
 
 def read_port():
@@ -20,6 +44,16 @@ def read_port():
         if value.isdecimal() and len(value) <= 5 and 1 <= int(value) <= 65535:
             return int(value)
         print("[HATA] 1 ile 65535 arasında bir port gir.")
+
+
+def read_kex_algorithm():
+    print("Anahtar dağıtım yöntemleri: 1) ECDH (ECC)  2) DH-2048 (Diffie-Hellman)  3) RSA-2048  4) ML-KEM-768 (Kyber)")
+    while True:
+        raw = input("Güvenli mod yöntemi [ECDH]: ")
+        algo = parse_kex_choice(raw)
+        if algo in SUPPORTED_KEX_ALGORITHMS:
+            return algo
+        print("[HATA] Geçerli bir yöntem seç (1-4 veya ECDH, DH-2048, RSA-2048, ML-KEM-768).")
 
 
 def read_keyboard(events):
@@ -40,6 +74,18 @@ def handle_line(line, state, connection):
         print(HELP)
     elif command == "/list":
         state.request(connection, MessageType.LIST_CLIENTS)
+    elif command == "/kex" or command.startswith("/kex "):
+        raw_algo = command[4:].strip()
+        algo = parse_kex_choice(raw_algo) if raw_algo else state.kex_algorithm
+        if not algo:
+            print("[HATA] Yöntem: ECDH, DH-2048, RSA-2048 veya ML-KEM-768")
+            return
+        if state.server_mode != "secure":
+            state.kex_algorithm = algo
+            print(f"[BİLGİ] Sunucu güvensiz modda. Yöntem seçimi kaydedildi: {algo}")
+            return
+        state.start_key_exchange(connection, algo)
+        print(f"[GÜVENLİ MOD] {algo} ile anahtar dağıtımı başlatılıyor...")
     elif command == "/to" or command.startswith("/to "):
         target = command[3:].strip()
         # Sunucu auto ve other hedeflerini toplu gönderim olarak yorumlar.
@@ -54,6 +100,8 @@ def handle_line(line, state, connection):
             print("Önce /to kullanıcı_adı ile bir alıcı seç.")
         elif not path:
             print('Kullanım: /pdf "dosya yolu.pdf"')
+        elif state.server_mode == "secure" and state.aes_key is None:
+            print("[HATA] Güvenli modda PDF göndermeden önce anahtar dağıtımı tamamlanmalıdır.")
         else:
             print(state.files.send(connection, state.target, path))
     elif command.startswith("/"):
@@ -63,14 +111,17 @@ def handle_line(line, state, connection):
     elif not state.target:
         print("Önce /to kullanıcı_adı ile bir alıcı seç.")
     else:
-        state.request(connection, MessageType.TEXT, line.encode("utf-8"),
-                      mode="INSECURE", target=state.target)
+        try:
+            state.send_text(connection, state.target, line)
+        except ValueError as exc:
+            print(f"[HATA] {exc}")
+            return
         print(chat_line(state.username, line))
 
 
-def run_session(connection, events, username):
+def run_session(connection, events, username, kex_algorithm=KeyExchangeAlgorithm.ECDH):
     """Klavye ve ağ olaylarını sırayla işleyerek tek bir oturum durumu tut."""
-    state = MessageHandler()
+    state = MessageHandler(kex_algorithm=kex_algorithm)
     try:
         session_loop(connection, events, username, state)
     finally:
@@ -111,13 +162,16 @@ def session_loop(connection, events, username, state):
             print(message)
         if not registered and state.username:
             print(HELP)
+            if state.server_mode == "secure" and state.aes_key is None:
+                state.start_key_exchange(connection, state.kex_algorithm)
+                print(f"[GÜVENLİ MOD] {state.kex_algorithm} ile anahtar dağıtımı başlatılıyor...")
             state.request(connection, MessageType.LIST_CLIENTS)
         elif not state.username and not state.pending:
             print("Yeni kullanıcı adı:")
 
 
 def main():
-    print("=" * 35, "     GÜVENSİZ MESAJLAŞMA", "=" * 35, sep="\n")
+    print("=" * 35, "     GÜVENLİ / GÜVENSİZ MESAJLAŞMA", "=" * 35, sep="\n")
     events = Queue()
     try:
         host = input("Sunucu IP [127.0.0.1]: ").strip() or "127.0.0.1"
@@ -125,10 +179,11 @@ def main():
         username = input("Kullanıcı adı: ").strip()
         while username in ("", "auto", "other"):
             username = input("Geçerli bir kullanıcı adı gir: ").strip()
+        kex_algorithm = read_kex_algorithm()
         connection = Connection(host, port, events)
         try:
             print("[BAŞARILI] Sunucuya bağlanıldı.")
-            run_session(connection, events, username)
+            run_session(connection, events, username, kex_algorithm=kex_algorithm)
         finally:
             connection.close()
     except (KeyboardInterrupt, EOFError):

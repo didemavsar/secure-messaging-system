@@ -7,11 +7,18 @@ from time import strftime
 from PySide6.QtCore import Qt, QTimer, QSize
 from PySide6.QtWidgets import (QApplication, QWidget, QStackedWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QListWidget, QListWidgetItem,
-    QScrollArea, QFileDialog, QMessageBox)
+    QScrollArea, QFileDialog, QMessageBox, QComboBox)
+from crypto.key_exchange import (
+    SUPPORTED_KEX_ALGORITHMS,
+    decrypt_frame_payload,
+    encrypt_frame_payload,
+    process_key_exchange_challenge,
+)
 from client.file_manager import FileManager
 from client.direct import RESERVED, addressed_to
 from client.connection import Connection
 from server.protocol import MessageType as M
+from server.security import SecurityError
 
 class GroupPanel(QWidget):
     """Grup işlemleri birebir sohbet seçiminden bağımsızdır."""
@@ -37,13 +44,14 @@ QLabel {background:transparent}
 #logo {font-size:25px;font-weight:bold;color:#5145cf}
 #muted {color:#566783;font-size:13px}
 #alert {color:#a04613;background:#fff1dd;padding:8px;border-radius:9px;font-size:13px}
+#secure {color:#166534;background:#dcfce7;padding:8px;border-radius:9px;font-size:13px}
 QPushButton {background:#5548d9;color:white;border:0;border-radius:11px;padding:13px 20px;font-weight:bold}
 QPushButton:hover {background:#4436bb}
 QPushButton:disabled {background:#acb4cb}
 #soft {color:#5145cf;background:#eeecff;padding:10px}
 #soft:hover {background:#dfdbff}
-QLineEdit {background:white;border:1px solid #dce1ef;border-radius:11px;padding:12px}
-QLineEdit:focus {border-color:#695ce5}
+QLineEdit, QComboBox {background:white;border:1px solid #dce1ef;border-radius:11px;padding:12px}
+QLineEdit:focus, QComboBox:focus {border-color:#695ce5}
 QListWidget {background:white;border:0;outline:0}
 QListWidget::item {padding-left:12px;border-radius:10px;color:#293759}
 QListWidget::item:hover {background:#f6f6ff}
@@ -90,8 +98,12 @@ def network(host, port, user, commands, events):
             if job == "list":
                 conn.send(M.LIST_CLIENTS)
             else:
-                target, body, entry = job
-                mid = conn.send(M.TEXT, body.encode(), target=target, mode="INSECURE")
+                target, body, entry, aes_key = job
+                if aes_key is not None:
+                    iv_b64, ciphertext = encrypt_frame_payload(aes_key, body.encode("utf-8"))
+                    mid = conn.send(M.TEXT, ciphertext, target=target, mode="SECURE", iv=iv_b64)
+                else:
+                    mid = conn.send(M.TEXT, body.encode(), target=target, mode="INSECURE")
                 events.put(("sent", (mid, target, entry)))
     except Exception as exc:
         events.put(("disconnect", str(exc)))
@@ -117,10 +129,14 @@ class Client(QStackedWidget):
         self.user.setMaxLength(32)
         self.host = QLineEdit("127.0.0.1")
         self.port = QLineEdit("5555")
+        self.kex_algo = QComboBox()
+        self.kex_algo.addItems(SUPPORTED_KEX_ALGORITHMS)
         for title, field in zip(("Kullanıcı adı","Sunucu adresi","Port"),(self.user,self.host,self.port)):
             form.addWidget(label(title, "muted"))
             form.addWidget(field)
             field.returnPressed.connect(self.start)
+        form.addWidget(label("Anahtar dağıtımı (Güvenli Mod)", "muted"))
+        form.addWidget(self.kex_algo)
         self.warning = label("", "alert")
         form.addWidget(self.warning)
         self.join = button("Bağlan", self.start)
@@ -151,7 +167,8 @@ class Client(QStackedWidget):
         bar, row = box(True, "bar", 20)
         self.title = label("", "title")
         row.addWidget(self.title, 1)
-        row.addWidget(label("Şifreleme kapalı", "alert"))
+        self.sec_badge = label("Şifreleme kapalı", "alert")
+        row.addWidget(self.sec_badge)
         right.addWidget(bar)
         self.info = label("", "muted")
         right.addWidget(self.info)
@@ -197,12 +214,21 @@ class Client(QStackedWidget):
         self.history, self.unread, self.drafts = defaultdict(list), defaultdict(int), {}
         self.pending, self.early = {}, {}
         self.online, self.target = set(), None
+        self.server_mode, self.aes_key = "insecure", None
+        self.selected_kex = self.kex_algo.currentText()
+        self._pending_kex_id = self._pending_kex_key = None
         self.files = FileManager()
         self.connection = None
         self.events, self.commands = Queue(), Queue()
         Thread(target=network, args=(host,port,self.me,self.commands,self.events), daemon=True).start()
         self.poll.start()
         self.deadline.start()
+
+    def _set_security_badge(self, text, secure=False):
+        self.sec_badge.setText(text)
+        self.sec_badge.setObjectName("secure" if secure else "alert")
+        self.sec_badge.style().unpolish(self.sec_badge)
+        self.sec_badge.style().polish(self.sec_badge)
 
     def stop(self, reason=""):
         for timer in (self.poll,self.sync,self.deadline):
@@ -211,6 +237,8 @@ class Client(QStackedWidget):
             self.files.close()
             self.commands.put(None)
         self.commands = None
+        self.aes_key = None
+        self._pending_kex_id = self._pending_kex_key = None
         self.setCurrentIndex(0)
         self.join.setEnabled(True)
         self.warning.setText(reason or "Mesajlar şifrelenmez ve sunucuda görülebilir.")
@@ -329,7 +357,7 @@ class Client(QStackedWidget):
         if body and self.submit.isEnabled():
             entry = [self.me, body, strftime("%H:%M"), "  ·  Gönderiliyor"]
             self.history[self.target].append(entry)
-            self.commands.put((self.target,body,entry))
+            self.commands.put((self.target,body,entry,self.aes_key))
             self.input.clear()
             self.render()
 
@@ -378,25 +406,63 @@ class Client(QStackedWidget):
                     continue
                 sender = h["sender"]
                 if h["type"] == M.TEXT:
-                    self.record(sender, sender, payload.decode("utf8", "replace"))
+                    text_bytes = payload
+                    if h.get("mode") == "SECURE":
+                        if self.aes_key is None:
+                            self.record(sender, sender, "[HATA] Şifreli mesaj için AES anahtarı hazır değil.")
+                            continue
+                        try:
+                            text_bytes = decrypt_frame_payload(self.aes_key, h.get("iv"), payload)
+                        except SecurityError as exc:
+                            self.record(sender, sender, f"[HATA] {exc.detail}")
+                            continue
+                    self.record(sender, sender, text_bytes.decode("utf8", "replace"))
                 else:
                     result = self.files.receive(h, payload)
                     if result and (h["type"] == M.FILE_END or result.startswith("[HATA]")):
                         self.record(sender, sender, result)
+            elif h["type"] == M.KEY_EXCHANGE_CHALLENGE:
+                if h.get("msg_id") != self._pending_kex_id or not self.connection:
+                    continue
+                try:
+                    aes_key, finish_fields = process_key_exchange_challenge(h, algorithm=self.selected_kex)
+                except SecurityError as exc:
+                    return self.stop(exc.detail)
+                self._pending_kex_key = aes_key
+                self.connection.send(M.KEY_EXCHANGE_FINISH, msg_id=self._pending_kex_id, **finish_fields)
             elif h["type"] in (M.ACK, M.ERROR) and self.files.matches(h):
                 result = self.files.reply(h)
                 if result:
                     self.progress(self.files.upload.path.name + " · " + result)
             elif h["type"] == M.ERROR and not self.sync.isActive():
                 return self.stop(h.get("detail","Kullanıcı adı kabul edilmedi."))
+            elif h["type"] == M.ACK and action == "KEY_EXCHANGE":
+                if h.get("msg_id") != self._pending_kex_id or self._pending_kex_key is None:
+                    continue
+                self.aes_key = self._pending_kex_key
+                self.files.aes_key = self.aes_key
+                self._pending_kex_key = None
+                algo = h.get("algorithm", self.selected_kex)
+                self._set_security_badge(f"Şifreli · {algo} · AES-128", secure=True)
+                self.deadline.stop()
+                self.account.setText(f"●  {self.me}   ·   {algo}")
+                self.setCurrentIndex(1)
+                self.sync.start()
+                self.update_view()
             elif h["type"] == M.ACK and action in (M.REGISTER,M.LIST_CLIENTS):
                 self.online = set(h["connected_clients"]) - {self.me} - RESERVED
                 if action == M.REGISTER:
-                    self.deadline.stop()
-                    self.account.setText("●  " + self.me + "   ·   Bağlı")
-                    self.setCurrentIndex(1)
-                    self.sync.start()
-                    self.update_view()
+                    self.server_mode = h.get("mode", "insecure")
+                    if self.server_mode == "secure":
+                        self.warning.setText(f"Anahtar dağıtımı yapılıyor ({self.selected_kex})…")
+                        self._pending_kex_id = self.connection.send(M.KEY_EXCHANGE_INIT, algorithm=self.selected_kex)
+                    else:
+                        self._set_security_badge("Şifreleme kapalı", secure=False)
+                        self.deadline.stop()
+                        self.account.setText("●  " + self.me + "   ·   Bağlı")
+                        self.setCurrentIndex(1)
+                        self.sync.start()
+                        self.update_view()
                 else:
                     self.refresh()
             elif action == M.TEXT or h["type"] == M.ERROR:

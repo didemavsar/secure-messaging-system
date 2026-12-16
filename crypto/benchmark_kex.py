@@ -1,21 +1,14 @@
 """4 anahtar dağıtım yöntemi için 10 ölçümlü performans ve paket boyutu karşılaştırması."""
 
-import base64
-import os
 from pathlib import Path
-import secrets
 import socket
 import statistics
 import tempfile
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_padding
-from kyber_py.ml_kem import ML_KEM_768
-
+from crypto.key_exchange import process_key_exchange_challenge
 from server.config import ServerConfig
 from server.protocol import KeyExchangeAlgorithm, MessageType, encode_frame, read_frame
 from server.relay_server import RelayServer
-from server.security import derive_aes128_key
 
 ALGORITHMS = [
     KeyExchangeAlgorithm.RSA_2048,
@@ -46,44 +39,7 @@ def _measure_single_kex(host: str, port: int, client_id: str, algorithm: str) ->
         if ch_h.get("type") != MessageType.KEY_EXCHANGE_CHALLENGE:
             raise RuntimeError(f"Challenge bekleniyordu: {ch_h}")
 
-        if algorithm == KeyExchangeAlgorithm.RSA_2048:
-            pub = serialization.load_pem_public_key(ch_h["public_key_pem"].encode("ascii"))
-            aes_key = os.urandom(16)
-            enc_key = pub.encrypt(
-                aes_key,
-                asym_padding.OAEP(
-                    mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
-                    algorithm=hashes.SHA256(),
-                    label=None,
-                ),
-            )
-            finish_fields = {"encrypted_key": base64.b64encode(enc_key).decode("ascii")}
-        elif algorithm == KeyExchangeAlgorithm.DH_2048:
-            p = int(ch_h["p"], 16)
-            g = int(ch_h["g"])
-            priv_x = secrets.randbelow(p - 3) + 2
-            pub_y = pow(g, priv_x, p)
-            server_y = int(ch_h["server_public_y"], 16)
-            shared = pow(server_y, priv_x, p).to_bytes(256, "big")
-            aes_key = derive_aes128_key(shared)
-            finish_fields = {"client_public_y": format(pub_y, "x")}
-        elif algorithm == KeyExchangeAlgorithm.ECDH:
-            priv = ec.generate_private_key(ec.SECP256R1())
-            server_pub = serialization.load_pem_public_key(ch_h["server_public_pem"].encode("ascii"))
-            aes_key = derive_aes128_key(priv.exchange(ec.ECDH(), server_pub))
-            pub_pem = priv.public_key().public_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PublicFormat.SubjectPublicKeyInfo,
-            ).decode("ascii")
-            finish_fields = {"client_public_pem": pub_pem}
-        else:
-            ek = base64.b64decode(ch_h["ek"].encode("ascii"))
-            shared, ct = ML_KEM_768.encaps(ek)
-            aes_key = derive_aes128_key(shared)
-            finish_fields = {"ciphertext": base64.b64encode(ct).decode("ascii")}
-
-        if len(aes_key) != 16:
-            raise RuntimeError("Üretilen AES anahtarı 16 byte değil.")
+        _, finish_fields = process_key_exchange_challenge(ch_h, algorithm=algorithm)
 
         sock.sendall(
             encode_frame(

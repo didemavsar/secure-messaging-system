@@ -1,4 +1,4 @@
-"""Güvensiz modda parçalı PDF aktarımı. Soketi yalnız Connection dinler."""
+"""Güvensiz ve güvenli modda parçalı PDF aktarımı. Soketi yalnız Connection dinler."""
 
 import hashlib
 import os
@@ -10,7 +10,9 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from crypto.key_exchange import decrypt_frame_payload, encrypt_frame_payload
 from server.protocol import MessageType as M
+from server.security import SecurityError
 from .direct import is_peer
 
 
@@ -35,10 +37,11 @@ def validate_pdf(stream):
 class Upload:
     """Hedef gönderim başında sabitlenir. /to değişse de aktarım devam eder."""
 
-    def __init__(self, connection, target, path):
+    def __init__(self, connection, target, path, aes_key=None):
         self.connection = connection
         self.target = target
         self.path = path
+        self.aes_key = aes_key
         self.id = str(uuid4())
         self.cancel = threading.Event()
         self.updated = time.monotonic()
@@ -46,7 +49,8 @@ class Upload:
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def run(self):
-        fields = dict(msg_id=self.id, target=self.target, mode="INSECURE",
+        mode = "SECURE" if self.aes_key is not None else "INSECURE"
+        fields = dict(msg_id=self.id, target=self.target, mode=mode,
                       filename=self.path.name)
         started = False
         sent = 0
@@ -63,7 +67,11 @@ class Upload:
                     block = stream.read(min(CHUNK_SIZE, self.size - sent))
                     if not block:
                         raise ValueError("Gönderim sırasında dosya kısaldı.")
-                    self.connection.send(M.FILE_CHUNK, block, chunk_index=index, **fields)
+                    if self.aes_key is not None:
+                        iv_b64, payload = encrypt_frame_payload(self.aes_key, block)
+                        self.connection.send(M.FILE_CHUNK, payload, chunk_index=index, iv=iv_b64, **fields)
+                    else:
+                        self.connection.send(M.FILE_CHUNK, block, chunk_index=index, **fields)
                     digest.update(block)
                     sent += len(block)
                     index += 1
@@ -164,8 +172,9 @@ class Download:
 class FileManager:
     """İndirmeleri gönderen ve UUID ile, gönderimi sunucu onayıyla izle."""
 
-    def __init__(self, folder=DOWNLOADS):
+    def __init__(self, folder=DOWNLOADS, aes_key=None):
         self.folder = folder
+        self.aes_key = aes_key
         self.downloads = {}
         self.upload = None
 
@@ -183,7 +192,7 @@ class FileManager:
             valid = False
         if not valid:
             return "[HATA] Geçerli bir .pdf dosyası seç."
-        self.upload = Upload(connection, target, path)
+        self.upload = Upload(connection, target, path, aes_key=self.aes_key)
         self.upload.thread.start()
         return f"[Gönderim] {path.name} → {target} %0"
 
@@ -220,7 +229,15 @@ class FileManager:
             if not transfer:
                 return
             if header["type"] == M.FILE_CHUNK:
-                return transfer.append(header.get("chunk_index"), payload)
+                chunk_data = payload
+                if header.get("mode") == "SECURE":
+                    if self.aes_key is None:
+                        raise ValueError("Şifreli dosya parçası için AES anahtarı hazır değil.")
+                    try:
+                        chunk_data = decrypt_frame_payload(self.aes_key, header.get("iv"), payload)
+                    except SecurityError as exc:
+                        raise ValueError(exc.detail) from exc
+                return transfer.append(header.get("chunk_index"), chunk_data)
             path = transfer.finish(header)
             self._remove(key)
             return f"[PDF] {sender} gönderdi. SHA-256 doğrulandı: {path}"
