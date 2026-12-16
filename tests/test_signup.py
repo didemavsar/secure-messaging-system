@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 from client.signup import SignUpError, sign_up_user
@@ -8,6 +9,14 @@ from server.config import ServerConfig
 from server.protocol import KeyExchangeAlgorithm
 from server.relay_server import RelayServer
 from server.users import UserRegistrationError, UserRegistry
+
+
+def _connected_after_close(server: RelayServer) -> list[str]:
+    # Kayıt bağlantısı kapandıktan sonra sunucunun oturumu silmesi birkaç ms sürebilir.
+    deadline = time.monotonic() + 3
+    while server.connected_client_ids() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return server.connected_client_ids()
 
 
 class UserRegistryUnitTests(unittest.TestCase):
@@ -66,7 +75,7 @@ class SignUpIntegrationTests(unittest.TestCase):
             result = sign_up_user("127.0.0.1", server.port, "elif", "parola123", mode="insecure")
             self.assertEqual(result["username"], "elif")
             self.assertTrue(server.users.is_registered("elif"))
-            self.assertEqual(server.connected_client_ids(), [])
+            self.assertEqual(_connected_after_close(server), [])
 
             with self.assertRaises(SignUpError) as dup_ctx:
                 sign_up_user("127.0.0.1", server.port, "elif", "parola456", mode="insecure")
@@ -106,7 +115,7 @@ class SignUpIntegrationTests(unittest.TestCase):
             self.assertEqual(r1["username"], "elif")
             self.assertEqual(r2["username"], "didem")
             self.assertEqual(server.users.list_usernames(), ["didem", "elif"])
-            self.assertEqual(server.connected_client_ids(), [])
+            self.assertEqual(_connected_after_close(server), [])
 
 
 if __name__ == "__main__":
