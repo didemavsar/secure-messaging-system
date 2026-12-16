@@ -37,6 +37,44 @@ class MessageStoreTests(unittest.TestCase):
         self.assertEqual([m["body"] for m in history], [f"m{i}" for i in range(15, 25)])
         self.assertFalse(any(m["unread"] for m in history))
 
+    def test_limit_is_applied_per_chat(self) -> None:
+        # Ece-Ada sohbetinde 20 mesaj, Ece-Can sohbetinde 3 mesaj, Ece'nin grubunda 12 mesaj.
+        for i in range(20):
+            _send_direct(self.store, "ada", "ece", f"ada{i}", delivered=True)
+        for i in range(3):
+            _send_direct(self.store, "can", "ece", f"can{i}", delivered=True)
+        for i in range(12):
+            self.store.save("ada", f"grup{i}", {"ece": ("g1", True), "ada": ("g1", True)}, is_group=True)
+
+        # 10'dan fazla olan sohbetler 10'a iner, 3 mesajlı sohbetin hepsi kalır.
+        self.assertEqual(self.store.count("ece", "ada"), (10, 0))
+        self.assertEqual(self.store.count("ece", "can"), (3, 0))
+        self.assertEqual(self.store.count("ece", "g1"), (10, 0))
+        self.assertEqual(self.store.count("can", "ece"), (3, 0))
+
+        history = self.store.fetch_history("ece")
+        by_chat: dict[str, list[str]] = {}
+        for m in history:
+            by_chat.setdefault(m["chat"], []).append(m["body"])
+        self.assertEqual(by_chat["ada"], [f"ada{i}" for i in range(10, 20)])
+        self.assertEqual(by_chat["can"], ["can0", "can1", "can2"])
+        self.assertEqual(by_chat["g1"], [f"grup{i}" for i in range(2, 12)])
+
+    def test_offline_messages_in_one_chat_do_not_delete_other_chats(self) -> None:
+        for i in range(4):
+            _send_direct(self.store, "can", "ece", f"can{i}", delivered=True)
+        for i in range(5):
+            _send_direct(self.store, "ada", "ece", f"eski{i}", delivered=True)
+        # Ada'dan çevrim dışıyken 15 mesaj gelir.
+        for i in range(15):
+            _send_direct(self.store, "ada", "ece", f"yeni{i}", delivered=False)
+
+        history = self.store.fetch_history("ece")
+        self.assertEqual(len(history), 4 + 5 + 15)
+        # Teslimden sonra Ada sohbeti 10'a iner, Can sohbeti olduğu gibi kalır.
+        self.assertEqual(self.store.count("ece", "ada"), (10, 0))
+        self.assertEqual(self.store.count("ece", "can"), (4, 0))
+
     def test_offline_messages_beyond_ten_are_all_kept(self) -> None:
         for i in range(20):
             _send_direct(self.store, "ada", "ece", f"eski{i}", delivered=True)
