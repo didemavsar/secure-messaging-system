@@ -115,9 +115,9 @@ Her TCP çerçevesi şu yapıdadır:
 Sunucu metin mesajlarını `server/messages.sqlite3` dosyasında tutar (`--db` ile değiştirilebilir). PDF'ler bu veritabanına yazılmaz.
 
 - Her mesaj, konuşmadaki her kullanıcı için ayrı bir satır olarak kaydedilir.
-- Kullanıcı başına, teslim edilmiş mesajlardan yalnızca **son 10** tanesi tutulur; daha eskileri silinir (`--history-limit`).
+- Sınır **her sohbet için ayrı** uygulanır (birebir sohbet veya grup): her sohbette teslim edilmiş mesajlardan yalnızca **son 10** tanesi tutulur, daha eskileri silinir (`--history-limit`). 10'dan az mesajı olan sohbetin hepsi kalır; bir sohbetin silinmesi diğer sohbetleri etkilemez.
 - Alıcı çevrim dışıyken gelen mesajların **hepsi** tutulur (10'dan fazla olsa bile). Hiç kayıt olmamış bir kullanıcıya gönderilen mesaj için `NO_TARGET_CLIENT` hatası döner.
-- Kullanıcı bağlanıp `HISTORY` gönderdiğinde (güvenli modda anahtar değişiminden sonra) çevrim dışıyken gelen mesajların hepsi ve onlardan önceki son 10 mesaj gelir. Ardından bu mesajlar teslim edilmiş sayılır ve yine yalnızca son 10 tanesi kalır.
+- Kullanıcı bağlanıp `HISTORY` gönderdiğinde (güvenli modda anahtar değişiminden sonra) her sohbet için çevrim dışıyken gelen mesajların hepsi ve onlardan önceki son 10 mesaj gelir. Ardından bu mesajlar teslim edilmiş sayılır ve her sohbette yine yalnızca son 10 tanesi kalır.
 - Yanıt, `ACK` başlığı (`action:"HISTORY"`, `count`, `unread`) ve gövdede `{"messages":[...]}` JSON'undan oluşur. Güvenli modda gövde, kullanıcının AES-128 anahtarıyla şifrelenir.
 - Çevrim dışı alıcıya giden `TEXT`/`GROUP_TEXT` için `ACK` içinde `stored_for` listesi döner.
 

@@ -19,7 +19,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--received-dir", type=Path, default=defaults.received_dir, help="PDF kayıt klasörü")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite mesaj veritabanı")
     parser.add_argument("--history-limit", type=int, default=defaults.history_limit,
-                        help="Kullanıcı başına saklanan son mesaj sayısı")
+                        help="Sohbet başına saklanan son mesaj sayısı")
     return parser.parse_args(argv)
 
 
