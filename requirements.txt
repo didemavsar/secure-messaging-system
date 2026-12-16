@@ -1,2 +1,3 @@
 cryptography>=42.0.0
 kyber-py>=1.0.1
+PySide6>=6.5
