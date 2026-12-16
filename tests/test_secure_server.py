@@ -1,0 +1,300 @@
+import base64
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import socket
+import tempfile
+import unittest
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_padding
+from kyber_py.ml_kem import ML_KEM_768
+
+from server.config import ServerConfig
+from server.protocol import KeyExchangeAlgorithm, MessageType, encode_frame, read_frame
+from server.relay_server import RelayServer
+from server.security import aes128_decrypt, aes128_encrypt, derive_aes128_key
+
+
+SAMPLE_PDF = b"%PDF-1.4\n1 0 obj<< /Type /Catalog >>endobj\n%%EOF\n" * 600
+
+
+def _client_key_exchange(sock: socket.socket, algorithm: str) -> tuple[bytes, dict]:
+    sock.sendall(
+        encode_frame(
+            {"type": MessageType.KEY_EXCHANGE_INIT, "algorithm": algorithm, "msg_id": f"kex-{algorithm}"}
+        )
+    )
+    ch_h, _ = read_frame(sock)
+    assert ch_h["type"] == MessageType.KEY_EXCHANGE_CHALLENGE
+
+    if algorithm == KeyExchangeAlgorithm.RSA_2048:
+        pub = serialization.load_pem_public_key(ch_h["public_key_pem"].encode("ascii"))
+        aes_key = os.urandom(16)
+        enc_key = pub.encrypt(
+            aes_key,
+            asym_padding.OAEP(
+                mgf=asym_padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None,
+            ),
+        )
+        finish_fields = {"encrypted_key": base64.b64encode(enc_key).decode("ascii")}
+    elif algorithm == KeyExchangeAlgorithm.DH_2048:
+        p = int(ch_h["p"], 16)
+        g = int(ch_h["g"])
+        priv_x = secrets.randbelow(p - 3) + 2
+        pub_y = pow(g, priv_x, p)
+        server_y = int(ch_h["server_public_y"], 16)
+        shared = pow(server_y, priv_x, p).to_bytes(256, "big")
+        aes_key = derive_aes128_key(shared)
+        finish_fields = {"client_public_y": format(pub_y, "x")}
+    elif algorithm == KeyExchangeAlgorithm.ECDH:
+        priv = ec.generate_private_key(ec.SECP256R1())
+        server_pub = serialization.load_pem_public_key(ch_h["server_public_pem"].encode("ascii"))
+        aes_key = derive_aes128_key(priv.exchange(ec.ECDH(), server_pub))
+        pub_pem = priv.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii")
+        finish_fields = {"client_public_pem": pub_pem}
+    else:
+        ek = base64.b64decode(ch_h["ek"].encode("ascii"))
+        shared, ct = ML_KEM_768.encaps(ek)
+        aes_key = derive_aes128_key(shared)
+        finish_fields = {"ciphertext": base64.b64encode(ct).decode("ascii")}
+
+    sock.sendall(
+        encode_frame(
+            {"type": MessageType.KEY_EXCHANGE_FINISH, "msg_id": f"kex-{algorithm}", **finish_fields}
+        )
+    )
+    ack_h, _ = read_frame(sock)
+    assert ack_h["type"] == MessageType.ACK
+    assert ack_h["action"] == "KEY_EXCHANGE"
+    return aes_key, ack_h
+
+
+def _connect_secure(host: str, port: int, client_id: str, algorithm: str) -> tuple[socket.socket, bytes, dict]:
+    sock = socket.create_connection((host, port), timeout=10.0)
+    sock.sendall(encode_frame({"type": MessageType.REGISTER, "client_id": client_id}))
+    ack_h, _ = read_frame(sock)
+    assert ack_h["type"] == MessageType.ACK
+    assert ack_h["mode"] == "secure"
+    aes_key, kex_metrics = _client_key_exchange(sock, algorithm)
+    return sock, aes_key, kex_metrics
+
+
+class SecureRelayServerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self.received_dir = Path(self._tmp_dir.name)
+        config = ServerConfig(
+            host="127.0.0.1",
+            port=0,
+            mode="secure",
+            received_dir=self.received_dir,
+        )
+        self.server = RelayServer(config)
+        self.server.start()
+
+    def tearDown(self) -> None:
+        self.server.stop()
+        self._tmp_dir.cleanup()
+
+    def test_all_four_key_exchange_methods_and_metrics(self) -> None:
+        for idx, algo in enumerate(
+            [
+                KeyExchangeAlgorithm.RSA_2048,
+                KeyExchangeAlgorithm.DH_2048,
+                KeyExchangeAlgorithm.ECDH,
+                KeyExchangeAlgorithm.ML_KEM_768,
+            ],
+            1,
+        ):
+            sock, aes_key, metrics = _connect_secure("127.0.0.1", self.server.port, f"u{idx}", algo)
+            try:
+                self.assertEqual(len(aes_key), 16)
+                self.assertEqual(metrics["algorithm"], algo)
+                self.assertGreaterEqual(metrics["keygen_ms"], 0.0)
+                self.assertGreaterEqual(metrics["exchange_ms"], 0.0)
+                self.assertGreater(metrics["packet_bytes"], 0)
+            finally:
+                sock.close()
+
+    def test_secure_text_and_pdf_reencryption_between_different_kex(self) -> None:
+        c1, k1, _ = _connect_secure("127.0.0.1", self.server.port, "client1", KeyExchangeAlgorithm.RSA_2048)
+        c2, k2, _ = _connect_secure("127.0.0.1", self.server.port, "client2", KeyExchangeAlgorithm.ML_KEM_768)
+        self.assertNotEqual(k1, k2)
+        try:
+            secret_msg = "Bu gizli metin Wiresharkta okunmamali!"
+            iv1, enc1 = aes128_encrypt(k1, secret_msg.encode("utf-8"))
+            wire_frame = encode_frame(
+                {
+                    "type": MessageType.TEXT,
+                    "mode": "SECURE",
+                    "target": "client2",
+                    "iv": base64.b64encode(iv1).decode("ascii"),
+                    "msg_id": "sec-txt-1",
+                },
+                enc1,
+            )
+            self.assertNotIn(secret_msg.encode("utf-8"), wire_frame)
+            c1.sendall(wire_frame)
+
+            rx_h, rx_p = read_frame(c2)
+            self.assertEqual(rx_h["mode"], "SECURE")
+            self.assertEqual(rx_h["sender"], "client1")
+            self.assertNotIn(secret_msg.encode("utf-8"), rx_p)
+            decrypted = aes128_decrypt(k2, base64.b64decode(rx_h["iv"]), rx_p).decode("utf-8")
+            self.assertEqual(decrypted, secret_msg)
+
+            ack_h, _ = read_frame(c1)
+            self.assertEqual(ack_h["type"], MessageType.ACK)
+            self.assertEqual(ack_h["relayed_to"], ["client2"])
+
+            # Şifreli tek-çerçeve PDF gönderimi ve sunucu diskinde açık PDF olarak kaydı
+            iv_pdf, enc_pdf = aes128_encrypt(k1, SAMPLE_PDF)
+            pdf_wire = encode_frame(
+                {
+                    "type": MessageType.PDF,
+                    "mode": "SECURE",
+                    "target": "client2",
+                    "filename": "gizli_rapor.pdf",
+                    "iv": base64.b64encode(iv_pdf).decode("ascii"),
+                    "msg_id": "sec-pdf-1",
+                },
+                enc_pdf,
+            )
+            self.assertNotIn(b"%PDF-1.4", pdf_wire)
+            c1.sendall(pdf_wire)
+
+            rx_pdf_h, rx_pdf_p = read_frame(c2)
+            self.assertNotIn(b"%PDF-1.4", rx_pdf_p)
+            plain_pdf = aes128_decrypt(k2, base64.b64decode(rx_pdf_h["iv"]), rx_pdf_p)
+            self.assertEqual(plain_pdf, SAMPLE_PDF)
+
+            ack_pdf, _ = read_frame(c1)
+            self.assertEqual(Path(ack_pdf["saved_path"]).read_bytes(), SAMPLE_PDF)
+        finally:
+            c1.close()
+            c2.close()
+
+    def test_secure_group_text_and_chunked_pdf_reencrypts_per_member(self) -> None:
+        c1, k1, _ = _connect_secure("127.0.0.1", self.server.port, "ali", KeyExchangeAlgorithm.ECDH)
+        c2, k2, _ = _connect_secure("127.0.0.1", self.server.port, "ayse", KeyExchangeAlgorithm.DH_2048)
+        c3, k3, _ = _connect_secure("127.0.0.1", self.server.port, "mehmet", KeyExchangeAlgorithm.ML_KEM_768)
+        try:
+            c1.sendall(encode_frame({"type": MessageType.CREATE_GROUP, "group_name": "GuvenliGrup"}))
+            gid = read_frame(c1)[0]["group_id"]
+            for m in ("ayse", "mehmet"):
+                c1.sendall(encode_frame({"type": MessageType.ADD_MEMBER, "group_id": gid, "member_id": m}))
+                _ = read_frame(c1)
+            _ = read_frame(c2)
+            _ = read_frame(c2)
+            _ = read_frame(c3)
+
+            msg = "Şifreli grup mesajı!"
+            iv, enc = aes128_encrypt(k1, msg.encode("utf-8"))
+            c1.sendall(
+                encode_frame(
+                    {
+                        "type": MessageType.GROUP_TEXT,
+                        "group_id": gid,
+                        "iv": base64.b64encode(iv).decode("ascii"),
+                        "msg_id": "sgt-1",
+                    },
+                    enc,
+                )
+            )
+            ack, _ = read_frame(c1)
+            self.assertEqual(sorted(ack["relayed_to"]), ["ayse", "mehmet"])
+
+            for sock, key in ((c2, k2), (c3, k3)):
+                h, p = read_frame(sock)
+                self.assertEqual(h["type"], MessageType.GROUP_TEXT)
+                self.assertEqual(h["mode"], "SECURE")
+                plain = aes128_decrypt(key, base64.b64decode(h["iv"]), p).decode("utf-8")
+                self.assertEqual(plain, msg)
+
+            # Parçalı şifreli grup PDF
+            sha = hashlib.sha256(SAMPLE_PDF).hexdigest()
+            c2.sendall(
+                encode_frame(
+                    {
+                        "type": MessageType.GROUP_FILE_START,
+                        "group_id": gid,
+                        "msg_id": "sgpdf-1",
+                        "filename": "sifreli_grup.pdf",
+                        "total_size": len(SAMPLE_PDF),
+                    }
+                )
+            )
+            for idx, off in enumerate(range(0, len(SAMPLE_PDF), 8192)):
+                chunk_plain = SAMPLE_PDF[off : off + 8192]
+                c_iv, c_enc = aes128_encrypt(k2, chunk_plain)
+                c2.sendall(
+                    encode_frame(
+                        {
+                            "type": MessageType.GROUP_FILE_CHUNK,
+                            "group_id": gid,
+                            "msg_id": "sgpdf-1",
+                            "filename": "sifreli_grup.pdf",
+                            "chunk_index": idx,
+                            "iv": base64.b64encode(c_iv).decode("ascii"),
+                        },
+                        c_enc,
+                    )
+                )
+            c2.sendall(
+                encode_frame(
+                    {
+                        "type": MessageType.GROUP_FILE_END,
+                        "group_id": gid,
+                        "msg_id": "sgpdf-1",
+                        "filename": "sifreli_grup.pdf",
+                        "total_size": len(SAMPLE_PDF),
+                        "sha256": sha,
+                    }
+                )
+            )
+
+            ack_end, _ = read_frame(c2)
+            self.assertEqual(ack_end["action"], MessageType.GROUP_FILE_END)
+            self.assertEqual(Path(ack_end["saved_path"]).read_bytes(), SAMPLE_PDF)
+
+            for sock, key in ((c1, k1), (c3, k3)):
+                sh, _ = read_frame(sock)
+                self.assertEqual(sh["type"], MessageType.GROUP_FILE_START)
+                assembled = bytearray()
+                while True:
+                    h, p = read_frame(sock)
+                    if h["type"] == MessageType.GROUP_FILE_CHUNK:
+                        self.assertNotIn(b"%PDF-1.4", p)
+                        assembled.extend(aes128_decrypt(key, base64.b64decode(h["iv"]), p))
+                    elif h["type"] == MessageType.GROUP_FILE_END:
+                        break
+                    else:
+                        self.fail(f"Beklenmeyen tip: {h['type']}")
+                self.assertEqual(bytes(assembled), SAMPLE_PDF)
+        finally:
+            c1.close()
+            c2.close()
+            c3.close()
+
+    def test_rejects_text_before_key_exchange(self) -> None:
+        sock = socket.create_connection(("127.0.0.1", self.server.port), timeout=5.0)
+        try:
+            sock.sendall(encode_frame({"type": MessageType.REGISTER, "client_id": "ham"}))
+            _ = read_frame(sock)
+            sock.sendall(encode_frame({"type": MessageType.TEXT, "target": "yok"}, b"acik"))
+            err_h, _ = read_frame(sock)
+            self.assertEqual(err_h["type"], MessageType.ERROR)
+            self.assertEqual(err_h["code"], "KEY_EXCHANGE_REQUIRED")
+        finally:
+            sock.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
