@@ -1,7 +1,8 @@
 import os
 import unittest
 
-from crypto.manual_aes import aes128_cbc_decrypt, aes128_cbc_encrypt, encrypt_block, expand_key
+from crypto.compare_aes import library_cbc_encrypt, library_cbc_decrypt
+from crypto.manual_aes import encrypt_block, expand_key
 from server.security import aes128_decrypt, aes128_encrypt
 
 
@@ -12,14 +13,14 @@ class ManualAesTests(unittest.TestCase):
         expected = bytes.fromhex("3925841d02dc09fbdc118597196a0b32")
         self.assertEqual(encrypt_block(pt, expand_key(key)), expected)
 
-    def test_matches_server_library_cbc_pkcs7(self) -> None:
+    def test_server_matches_library_cbc_pkcs7(self) -> None:
         key = os.urandom(16)
         for msg in (b"", b"A", b"0123456789ABCDEF", "Şifreli Türkçe Mesaj!".encode("utf-8")):
-            iv, lib_ct = aes128_encrypt(key, msg)
-            _, manual_ct = aes128_cbc_encrypt(key, msg, iv=iv)
+            iv, manual_ct = aes128_encrypt(key, msg)
+            lib_ct = library_cbc_encrypt(key, iv, msg)
             self.assertEqual(manual_ct, lib_ct)
-            self.assertEqual(aes128_cbc_decrypt(key, iv, lib_ct), msg)
-            self.assertEqual(aes128_decrypt(key, iv, manual_ct), msg)
+            self.assertEqual(library_cbc_decrypt(key, iv, manual_ct), msg)
+            self.assertEqual(aes128_decrypt(key, iv, lib_ct), msg)
 
 
 if __name__ == "__main__":
