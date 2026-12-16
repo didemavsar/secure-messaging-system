@@ -2,15 +2,13 @@
 Kriptoloji Dersi Güvenli Haberleşme Projesi (RSA, DH, ECC, Kyber ve Manuel AES ile Wireshark Analizi)
 
 ## Proje Özeti
-Bu proje 1 sunucu ve 2 istemciden oluşan bir mesajlaşma ve dosya aktarım sistemidir. İstemciler birbirine doğrudan bağlanmaz; tüm trafik **İstemci -> Sunucu -> Diğer İstemci** şeklinde ilerler.
+Bu proje 1 sunucu ve birden fazla istemciden oluşan bir mesajlaşma ve dosya aktarım sistemidir. İstemciler birbirine doğrudan bağlanmaz; tüm trafik **İstemci -> Sunucu -> Alıcı(lar)** şeklinde ilerler.
 
-Desteklenen veri türleri:
-- Klavyeden yazılan metin
-- Bilgisayardaki klasörden seçilen PDF dosyası
-
-Çalışma modları:
-- **Güvensiz Mod (Mevcut):** Metin ve PDF dosyaları şifrelenmeden gönderilir; Wireshark üzerinden içerik açıkça okunur.
-- **Güvenli Mod (Sonraki Aşama):** RSA-2048, Diffie-Hellman (2048-bit), ECC (ECDH) ve Kyber (ML-KEM-768) ile paylaşılan AES-128 anahtarı üzerinden şifreli iletişim ve manuel AES karşılaştırması.
+Desteklenen veri türleri ve özellikler:
+- Klavyeden yazılan metin ve bilgisayardan seçilen PDF dosyası gönderimi
+- Grup oluşturma, gruba kişi ekleme ve grup içi metin/PDF mesajlaşma
+- **Güvensiz Mod (`insecure`):** Metin ve PDF dosyaları şifrelenmeden gönderilir; Wireshark üzerinden içerik açıkça okunur.
+- **Güvenli Mod (`secure`):** RSA-2048, Diffie-Hellman (2048-bit), ECC (ECDH) ve Kyber (ML-KEM-768) ile istemci-sunucu arası AES-128 anahtar paylaşımı; sunucu gelen şifreli veriyi çözer, işler/kaydeder ve alıcı istemcinin kendi AES-128 anahtarıyla yeniden şifreleyerek iletir.
 
 ## Klasör Yapısı
 
@@ -18,17 +16,25 @@ Desteklenen veri türleri:
 secure-messaging-system/
 ├── server/
 │   ├── config.py
+│   ├── groups.py
 │   ├── protocol.py
+│   ├── security.py
 │   ├── storage.py
 │   ├── relay_server.py
 │   ├── main.py
 │   └── received_files/
 ├── client/
+│   ├── connection.py
+│   ├── message_handler.py
+│   └── main.py
 ├── crypto/
 ├── wireshark/
 ├── report/
 ├── tests/
-│   └── test_insecure_server.py
+│   ├── test_insecure_server.py
+│   ├── test_groups.py
+│   └── test_secure_server.py
+├── requirements.txt
 ├── .gitignore
 └── README.md
 ```
@@ -37,24 +43,37 @@ secure-messaging-system/
 Sistem aynı ağda en az 2 bilgisayarda çalıştırılır:
 
 - **Bilgisayar 1 (Sunucu):** `server/main.py` çalıştırılır (`0.0.0.0:5555` üzerinden dinler).
-- **Bilgisayar 2 (İstemciler):** `client1` ve `client2` uygulamaları Bilgisayar 1'in yerel IPv4 adresine ve `5555` TCP portuna bağlanır (isteğe bağlı olarak `client2` 3. bir bilgisayarda da çalıştırılabilir).
+- **Bilgisayar 2 (İstemciler):** İstemciler Bilgisayar 1'in yerel IPv4 adresine ve `5555` TCP portuna bağlanır (isteğe bağlı olarak farklı bilgisayarlarda çalıştırılabilir).
 
 ## Kurulum ve Çalıştırma
 
 ### Gereksinimler
-- Python 3.10 veya üzeri (Güvensiz Mod sunucu yalnızca standart kütüphane kullanır)
+- Python 3.10 veya üzeri
 - Wireshark
+- Güvenli Mod paketleri:
+  ```bash
+  pip install -r requirements.txt
+  ```
 
 ### Sunucuyu Başlatma (Bilgisayar 1)
+Güvensiz Mod:
 ```bash
-git clone https://github.com/didemavsar/secure-messaging-system.git
-cd secure-messaging-system
 python -m server.main --host 0.0.0.0 --port 5555 --mode insecure
 ```
 
-Bilgisayar 1'in yerel IP adresini görmek için Windows'ta `ipconfig`, Linux/macOS'ta `ip a` komutu kullanılır. Windows Güvenlik Duvarı engellerse TCP `5555` portuna izin verilmelidir:
+Güvenli Mod:
+```bash
+python -m server.main --host 0.0.0.0 --port 5555 --mode secure
+```
+
+Windows Güvenlik Duvarı engellerse TCP `5555` portuna izin verilmelidir:
 ```powershell
 New-NetFirewallRule -DisplayName "SecureMessagingServer-5555" -Direction Inbound -Protocol TCP -LocalPort 5555 -Action Allow
+```
+
+### İstemciyi Başlatma (Bilgisayar 2)
+```bash
+python -m client.main
 ```
 
 ### Testleri Çalıştırma
@@ -67,24 +86,38 @@ python -m unittest discover -s tests -v
 tcp.port == 5555
 ```
 
-## Paket / Mesaj Formatı (Güvensiz Mod)
-Wireshark'ta metin ve PDF içeriğinin (`%PDF-...`) doğrudan okunabilmesi için veriler Base64'e çevrilmeden ham byte olarak taşınır. Her TCP çerçevesi şu yapıdadır:
+## Paket / Mesaj Formatı
+Her TCP çerçevesi şu yapıdadır:
 
 ```text
-<UTF-8 JSON BAŞLIK>\n<HAM VERİ (size byte)>
+<UTF-8 JSON BAŞLIK>\n<HAM veya ŞİFRELİ PAYLOAD (size byte)>
 ```
 
-Mesaj tipleri:
+### Birebir ve Kontrol Mesajları
 - `REGISTER`: `{"type":"REGISTER","client_id":"client1","size":0}`
-- `TEXT`: Başlıkta `"type":"TEXT"`, `"sender"`, `"target"`, `"size"`; gövdede UTF-8 metin.
-- `FILE_START` / `FILE_CHUNK` / `FILE_END`: PDF dosyasını parçalı (`filename`, `total_size`, `chunk_index`, ham PDF byte'ları, `sha256`) gönderir. Tek parça küçük PDF'ler için `PDF` tipi de desteklenir.
-- `LIST_CLIENTS` / `PING`: Bağlı istemcileri listeleme ve bağlantı kontrolü.
-- `ACK` / `ERROR`: Sunucunun göndericiye döndüğü onay ve hata mesajları.
+- `LIST_CLIENTS` / `PING`: Bağlı istemci listesi ve bağlantı kontrolü
+- `TEXT`: Birebir metin mesajı (`target`, gövdede metin)
+- `FILE_START` / `FILE_CHUNK` / `FILE_END` / `PDF`: Birebir PDF dosya aktarımı
+- `ACK` / `ERROR`: Sunucu onay ve hata yanıtları
+
+### Grup Mesajları
+- `CREATE_GROUP`: `{"type":"CREATE_GROUP","group_name":"Proje","size":0}` → Sunucu `group_id` üretir ve oluşturanı üye ekler.
+- `ADD_MEMBER`: `{"type":"ADD_MEMBER","group_id":"grp_1","member_id":"ayse","size":0}` → Üyeye `ACK`, gruba/eklenen kişiye `GROUP_NOTIFY` döner.
+- `LIST_GROUPS`: Kullanıcının üyesi olduğu grupları listeler.
+- `GROUP_TEXT`: `group_id` hedefleyerek grup içi metin gönderir.
+- `GROUP_FILE_START` / `GROUP_FILE_CHUNK` / `GROUP_FILE_END` / `GROUP_PDF`: `group_id` hedefleyerek grup içi PDF gönderir.
+
+### Güvenli Mod Anahtar Değişimi ve Şifreleme
+1. İstemci → Sunucu: `{"type":"KEY_EXCHANGE_INIT","algorithm":"RSA-2048|DH-2048|ECDH|ML-KEM-768","size":0}`
+2. Sunucu → İstemci: `KEY_EXCHANGE_CHALLENGE` (seçilen yöntemin açık anahtar/değerleri ve `keygen_ms`)
+3. İstemci → Sunucu: `KEY_EXCHANGE_FINISH` (RSA'da `encrypted_key`, DH'da `client_public_y`, ECDH'da `client_public_pem`, Kyber'da `ciphertext`)
+4. Sunucu → İstemci: `ACK` (`action:"KEY_EXCHANGE"`, `keygen_ms`, `exchange_ms`, `packet_bytes`)
+5. Sonraki tüm veri çerçevelerinde başlıkta `"mode":"SECURE"` ve `"iv":"<base64 16-byte IV>"`, gövdede ise AES-128-CBC (PKCS7) şifreli byte dizisi yer alır.
 
 ## Görev Dağılımı
 
 | Üye | Görev | Klasör |
 | :--- | :--- | :--- |
-| Didem Avşar | Sunucu tarafı (TCP röle sunucusu, dosya kaydı, protokol yönetimi) | `server/` |
-| Grup Üyesi 2 | İstemci tarafı (`client1`, `client2`, metin ve PDF gönderimi/alımı) | `client/` |
-| Grup Üyesi 3 | Kripto modülleri (Manuel AES, RSA, DH, ECDH, Kyber), Wireshark ve rapor | `crypto/`, `wireshark/`, `report/` |
+| Didem Avşar | Sunucu tarafı (Güvensiz/Güvenli mod TCP sunucu, grup yönetimi, anahtar değişimi ve yeniden şifreleme) | `server/` |
+| Derya Yolcu | İstemci tarafı (`client1`, `client2` arayüzü ve sunucu iletişimi) | `client/` |
+| Grup Üyesi 3 | Kripto modülleri (Manuel AES, karşılaştırmalı ölçümler), Wireshark ve rapor | `crypto/`, `wireshark/`, `report/` |
