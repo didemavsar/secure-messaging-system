@@ -10,6 +10,7 @@ class MessageType:
     REGISTER = "REGISTER"
     LIST_CLIENTS = "LIST_CLIENTS"
     PING = "PING"
+    HISTORY = "HISTORY"
     TEXT = "TEXT"
     FILE_START = "FILE_START"
     FILE_CHUNK = "FILE_CHUNK"
