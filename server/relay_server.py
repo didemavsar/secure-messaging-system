@@ -91,6 +91,20 @@ class RelayServer:
             self.config.received_dir,
         )
 
+        address = sock.getsockname()[0]
+        if address.startswith("127."):
+            logger.warning("Yalnızca bu bilgisayardan erişilebilir. Yerel ağ için --host 0.0.0.0 kullanın.")
+        elif address == "0.0.0.0":
+            try:
+                # UDP ile veri göndermeden işletim sisteminin seçtiği adresi öğren.
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+                    route.connect(("192.0.2.1", 80))
+                    address = route.getsockname()[0]
+                logger.info("Önerilen sunucu adresi: %s | Port: %s", address, self.port)
+            except OSError:
+                logger.info("İstemcide sunucunun Wi-Fi veya Ethernet IPv4 adresini kullanın.")
+            logger.info("VPN veya sanal ağ varsa adresi Wi-Fi/Ethernet IPv4 ile karşılaştırın.")
+
     def serve_forever(self) -> None:
         self.start()
         try:
