@@ -1,1 +1,1 @@
-"""Şifresiz metin mesajlaşma istemcisi."""
+"""Şifresiz metin ve PDF aktarım istemcisi."""
