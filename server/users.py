@@ -1,16 +1,21 @@
-"""Kullanıcı kayıt (üye olma) deposu; parolaları PBKDF2-SHA256 ve tuz (salt) ile saklar."""
+"""Kullanıcı kayıt (üye olma) deposu; parolaları Salt + Pepper + PBKDF2-SHA256 ve AES-128 ile saklar."""
 
+import base64
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import threading
 from typing import Any
 
+from server.security import aes128_encrypt
+
 
 RESERVED_USERNAMES = frozenset({"auto", "other"})
-PBKDF2_ITERATIONS = 100_000
+PBKDF2_ITERATIONS = 200_000
+HASH_ALGORITHM = "PBKDF2-HMAC-SHA256+AES-128-CBC"
 
 
 class UserRegistrationError(Exception):
@@ -20,20 +25,61 @@ class UserRegistrationError(Exception):
         self.detail = detail
 
 
-def _hash_password(password: str, salt: bytes) -> str:
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
-    return digest.hex()
+def _apply_pepper(password: str, pepper: bytes) -> bytes:
+    """Sunucuya özgü pepper varsa parolayı PBKDF2 öncesinde HMAC-SHA256 ile karıştırır."""
+    raw = password.encode("utf-8")
+    if not pepper:
+        return raw
+    return hmac.new(pepper, raw, hashlib.sha256).digest()
+
+
+def _hash_password(password: str, salt: bytes, pepper: bytes = b"") -> bytes:
+    material = _apply_pepper(password, pepper)
+    return hashlib.pbkdf2_hmac("sha256", material, salt, PBKDF2_ITERATIONS)
+
+
+def _restrict_permissions(path: Path) -> None:
+    if os.name != "nt":
+        os.chmod(path, 0o600)
 
 
 class UserRegistry:
-    """Kullanıcı adı ve şifre ile yeni üye kaydını thread-safe ve kalıcı olarak yönetir."""
+    """Kullanıcı adı ve şifre ile yeni üye kaydını thread-safe ve şifreli özetle yönetir."""
 
-    def __init__(self, storage_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        storage_path: Path | None = None,
+        pepper: str | bytes | None = None,
+        db_key: bytes | None = None,
+    ) -> None:
         self.storage_path = storage_path
+        env_pepper = os.environ.get("SMS_PASSWORD_PEPPER", "")
+        raw_pepper = env_pepper if pepper is None else pepper
+        self._pepper = raw_pepper.encode("utf-8") if isinstance(raw_pepper, str) else bytes(raw_pepper)
+        self._db_key = db_key or self._load_or_create_db_key()
+        if len(self._db_key) != 16:
+            raise ValueError("Veritabanı mühürleme anahtarı 16 byte olmalıdır.")
         self._lock = threading.Lock()
         self._users: dict[str, dict[str, Any]] = {}
         if self.storage_path is not None:
             self._load()
+
+    def _load_or_create_db_key(self) -> bytes:
+        env_key_hex = os.environ.get("SMS_USERS_DB_KEY", "").strip()
+        if env_key_hex:
+            return bytes.fromhex(env_key_hex)
+        if self.storage_path is None:
+            return os.urandom(16)
+
+        key_path = self.storage_path.with_name(f".{self.storage_path.stem}.key")
+        if key_path.is_file():
+            return bytes.fromhex(key_path.read_text(encoding="ascii").strip())
+
+        key = os.urandom(16)
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        key_path.write_text(key.hex(), encoding="ascii")
+        _restrict_permissions(key_path)
+        return key
 
     def _load(self) -> None:
         assert self.storage_path is not None
@@ -59,6 +105,7 @@ class UserRegistry:
             json.dumps(self._users, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        _restrict_permissions(tmp_path)
         tmp_path.replace(self.storage_path)
 
     @staticmethod
@@ -104,7 +151,8 @@ class UserRegistry:
         key = clean_user.casefold()
 
         salt = os.urandom(16)
-        password_hash = _hash_password(valid_pass, salt)
+        digest = _hash_password(valid_pass, salt, self._pepper)
+        iv, sealed_digest = aes128_encrypt(self._db_key, digest)
         created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
         with self._lock:
@@ -116,8 +164,11 @@ class UserRegistry:
             self._users[key] = {
                 "username": clean_user,
                 "salt": salt.hex(),
-                "password_hash": password_hash,
+                "iv": base64.b64encode(iv).decode("ascii"),
+                "sealed_hash": base64.b64encode(sealed_digest).decode("ascii"),
+                "hash_algorithm": HASH_ALGORITHM,
                 "iterations": PBKDF2_ITERATIONS,
+                "peppered": bool(self._pepper),
                 "created_at": created_at,
             }
             self._save()
