@@ -832,7 +832,9 @@ class RelayServer:
             own_chat = group_id
         else:
             target = str(header["target"]).strip()
-            if self._get_session(target) is None and not self.messages.is_known_user(target):
+            # Daha önce bağlanmış ya da "Üye Ol" ile kayıt olmuş kullanıcıya çevrim dışı mesaj saklanır.
+            known = self.messages.is_known_user(target) or self.users.is_registered(target)
+            if self._get_session(target) is None and not known:
                 self._send_error(session, "NO_TARGET_CLIENT", f"Hedef istemci bulunamadı: {target}", msg_id=msg_id)
                 return None
             recipients = [target]

@@ -206,6 +206,24 @@ class InsecureServerHistoryTests(unittest.TestCase):
         finally:
             ada.close()
 
+    def test_signed_up_user_can_receive_offline_message(self) -> None:
+        # "Üye Ol" ile kayıt olmuş ama hiç bağlanmamış kullanıcı.
+        self.server.users.register_user("Elif", "sifre123")
+        ada = _register(self.port, "Ada")
+        try:
+            self._text(ada, "Elif", "hoş geldin", "w")
+            ack, _ = read_frame(ada)
+            self.assertEqual(ack["type"], MessageType.ACK, ack)
+            self.assertEqual(ack["stored_for"], ["Elif"])
+        finally:
+            ada.close()
+        elif_sock = _register(self.port, "Elif")
+        try:
+            _, messages = _history(elif_sock)
+            self.assertEqual([m["body"] for m in messages], ["hoş geldin"])
+        finally:
+            elif_sock.close()
+
     def test_group_message_is_stored_for_offline_member(self) -> None:
         ada = _register(self.port, "Ada")
         ece = _register(self.port, "Ece")
