@@ -712,6 +712,7 @@ class Client(QStackedWidget):
             self.show_error("Mesaj geçmişi çözülemedi.")
             return
         direct = defaultdict(list)
+        latest = None
         for m in messages:
             if not isinstance(m, dict) or m.get("id") in self.seen:
                 continue
@@ -729,11 +730,15 @@ class Client(QStackedWidget):
             elif is_peer(chat):
                 status = "  ·  Çevrim dışıyken geldi" if m.get("unread") else ""
                 direct[chat].append([sender, body, stamp, status])
+                latest = chat
                 if m.get("unread") and sender != self.me and chat != self.target:
                     self.unread[chat] += 1
         for peer, entries in direct.items():
             self.history[peer][:0] = entries
-        if self.target in direct:
+        if self.target is None and latest is not None:
+            # Tekrar girişte geçmiş boş ekranın arkasında kalmasın: son sohbeti aç.
+            self.open_chat(latest)
+        elif self.target in direct:
             self.update_view()
         else:
             self.refresh()
