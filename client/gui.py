@@ -8,7 +8,7 @@ from time import strftime
 from PySide6.QtCore import Qt, QTimer, QSize
 from PySide6.QtWidgets import (QApplication, QWidget, QStackedWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QListWidget, QListWidgetItem,
-    QScrollArea, QFileDialog, QMessageBox, QComboBox)
+    QScrollArea, QFileDialog, QMessageBox, QComboBox, QDialog)
 from crypto.key_exchange import (
     SUPPORTED_KEX_ALGORITHMS,
     decrypt_frame_payload,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QProgressBar
 from client.pdf_cards import send_packet, Card, Cards, size_text, SENDING, DOWNLOADING
 from client.direct import RESERVED, addressed_to
 from client.connection import Connection
+from client.signup import SignUpError, sign_up_user
 from server.protocol import MessageType as M
 from server.security import SecurityError
 
@@ -75,6 +76,94 @@ def button(value, fn, name=""):
     w.clicked.connect(fn)
     w.setCursor(Qt.PointingHandCursor)
     return w
+
+
+class SignUpDialog(QDialog):
+    """Yalnızca kullanıcı adı ve şifre ile yeni üye kaydı penceresi."""
+
+    def __init__(self, parent, host, port, mode, kex_algorithm):
+        super().__init__(parent)
+        self.setWindowTitle("Üye Ol")
+        self.setFixedWidth(390)
+        self.setStyleSheet(STYLE)
+        self.mode = mode
+        self.kex_algorithm = kex_algorithm
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(24, 24, 24, 24)
+        root.setSpacing(10)
+        root.addWidget(label("Yeni Üye Kaydı", "title"))
+
+        self.host = QLineEdit(host)
+        self.port = QLineEdit(port)
+        self.username = QLineEdit()
+        self.username.setMaxLength(32)
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.Password)
+        self.confirm = QLineEdit()
+        self.confirm.setEchoMode(QLineEdit.Password)
+
+        for title, field in (
+            ("Sunucu adresi", self.host),
+            ("Port", self.port),
+            ("Kullanıcı adı", self.username),
+            ("Şifre", self.password),
+            ("Şifre tekrar", self.confirm),
+        ):
+            root.addWidget(label(title, "muted"))
+            root.addWidget(field)
+
+        self.status = label("", "alert")
+        self.status.hide()
+        root.addWidget(self.status)
+
+        actions = QHBoxLayout()
+        actions.addWidget(button("Vazgeç", self.reject, "soft"))
+        self.submit_btn = button("Kayıt Ol", self.submit)
+        actions.addWidget(self.submit_btn)
+        root.addLayout(actions)
+        self.confirm.returnPressed.connect(self.submit)
+
+    def submit(self):
+        host = self.host.text().strip()
+        try:
+            port = int(self.port.text())
+            if not host or not 0 < port < 65536:
+                raise ValueError
+        except ValueError:
+            self.status.setText("Sunucu adresini ve portu kontrol et.")
+            self.status.show()
+            return
+
+        username = self.username.text().strip()
+        password = self.password.text()
+        if password != self.confirm.text():
+            self.status.setText("Şifreler eşleşmiyor.")
+            self.status.show()
+            return
+
+        self.submit_btn.setEnabled(False)
+        try:
+            result = sign_up_user(
+                host,
+                port,
+                username,
+                password,
+                mode=self.mode,
+                kex_algorithm=self.kex_algorithm,
+            )
+        except SignUpError as exc:
+            self.status.setText(exc.detail)
+            self.status.show()
+            self.submit_btn.setEnabled(True)
+            return
+
+        QMessageBox.information(
+            self,
+            "Üye Ol",
+            f"'{result['username']}' için kayıt tamamlandı.",
+        )
+        self.accept()
 
 def network(host, port, user, commands, events):
     """Bağlantı ve yazma işlemlerini Qt iş parçacığından ayır."""
@@ -160,6 +249,8 @@ class Client(QStackedWidget):
         form.addWidget(self.warning)
         self.join = button("Bağlan", self.start)
         form.addWidget(self.join)
+        self.signup_btn = button("Üye Ol", self.open_signup, "soft")
+        form.addWidget(self.signup_btn)
         self.addWidget(page)
 
         page, layout = box(True)
@@ -225,6 +316,16 @@ class Client(QStackedWidget):
         self.kex_label.setVisible(secure)
         self.kex_algo.setVisible(secure)
         self.warning.setText("" if secure else "Mesajlar şifrelenmez ve sunucuda görülebilir.")
+
+    def open_signup(self):
+        dialog = SignUpDialog(
+            self,
+            self.host.text().strip() or "127.0.0.1",
+            self.port.text().strip() or "5555",
+            self.mode.currentData() or "insecure",
+            self.kex_algo.currentText(),
+        )
+        dialog.exec()
 
     def start(self):
         if self.commands is not None:
