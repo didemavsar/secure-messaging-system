@@ -13,3 +13,9 @@ class ServerConfig:
     max_payload_bytes: int = 100 * 1024 * 1024
     received_dir: Path = Path(__file__).resolve().parent / "received_files"
     users_file: Path | None = None
+    # None: veritabanı bellekte tutulur (testler için). server.main dosya yolu verir.
+    db_path: Path | None = None
+    history_limit: int = 10
+
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parent / "messages.sqlite3"

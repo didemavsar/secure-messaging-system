@@ -10,3 +10,4 @@ Thumbs.db
 server/received_files/*
 !server/received_files/.gitkeep
 server/users.json
+server/messages.sqlite3*

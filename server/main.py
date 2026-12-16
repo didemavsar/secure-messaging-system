@@ -6,7 +6,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from server.config import ServerConfig
+from server.config import DEFAULT_DB_PATH, ServerConfig
 from server.relay_server import RelayServer
 
 
@@ -17,6 +17,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=defaults.port, help="Dinlenecek TCP port numarası")
     parser.add_argument("--mode", choices=["insecure", "secure"], default=defaults.mode, help="Çalışma modu")
     parser.add_argument("--received-dir", type=Path, default=defaults.received_dir, help="PDF kayıt klasörü")
+    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="SQLite mesaj veritabanı")
+    parser.add_argument("--history-limit", type=int, default=defaults.history_limit,
+                        help="Kullanıcı başına saklanan son mesaj sayısı")
     return parser.parse_args(argv)
 
 
@@ -32,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         mode=args.mode,
         received_dir=args.received_dir,
+        db_path=args.db,
+        history_limit=args.history_limit,
     )
     server = RelayServer(config)
     server.serve_forever()
