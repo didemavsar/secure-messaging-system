@@ -6,6 +6,7 @@ from typing import Any
 
 
 class MessageType:
+    SIGN_UP = "SIGN_UP"
     REGISTER = "REGISTER"
     LIST_CLIENTS = "LIST_CLIENTS"
     PING = "PING"
