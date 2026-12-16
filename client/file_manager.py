@@ -37,7 +37,9 @@ def validate_pdf(stream):
 class Upload:
     """Hedef gönderim başında sabitlenir. /to değişse de aktarım devam eder."""
 
-    def __init__(self, connection, target, path, aes_key=None):
+    def __init__(self, connection, target, path, aes_key=None, *, report=None, snapshot=None):
+        self.snapshot = snapshot
+        self.report = report
         self.connection = connection
         self.target = target
         self.path = path
@@ -56,6 +58,8 @@ class Upload:
         sent = 0
         try:
             with self.path.open("rb") as stream:
+                if self.snapshot:
+                    self.snapshot.open()
                 self.size = validate_pdf(stream)
                 if self.cancel.is_set():
                     return
@@ -72,21 +76,31 @@ class Upload:
                         self.connection.send(M.FILE_CHUNK, payload, chunk_index=index, iv=iv_b64, **fields)
                     else:
                         self.connection.send(M.FILE_CHUNK, block, chunk_index=index, **fields)
+                    if self.snapshot:
+                        self.snapshot.stream.write(block)
                     digest.update(block)
                     sent += len(block)
                     index += 1
                     self.updated = time.monotonic()
                     if sent * 100 // self.size > percent:
                         percent = sent * 100 // self.size
-                        self.connection.events.put(("pdf", f"[Gönderim] {self.path.name} %{percent}"))
+                        if self.report:
+                            self.report(percent)
+                        else:
+                            self.connection.events.put(("pdf", f"[Gönderim] {self.path.name} %{percent}"))
                 if self.cancel.is_set():
                     return
+                if self.snapshot:
+                    self.snapshot.stream.flush()
                 self.digest = digest.hexdigest()
                 self.connection.send(M.FILE_END, total_size=sent, sha256=self.digest, **fields)
         except (OSError, ValueError) as exc:
             if not self.cancel.is_set():
                 self.cancel.set()
-                self.connection.events.put(("pdf", f"[HATA] PDF gönderilemedi: {exc}"))
+                if self.report:
+                    self.report(None)
+                else:
+                    self.connection.events.put(("pdf", f"[HATA] PDF gönderilemedi: {exc}"))
                 # Protokolde iptal paketi yok. Eksik aktarımı boyut kontrolüyle kapat.
                 if started and sent < self.size:
                     try:
@@ -130,13 +144,16 @@ class Download:
             self.percent = percent
             return f"[İndirme] {self.stem}.pdf %{percent}"
 
-    def finish(self, header):
+    def finish(self, header, destination=None):
         if self.received != self.size or header.get("total_size") != self.size:
             raise ValueError("Dosya boyutu uyuşmuyor.")
         if header.get("sha256") != self.digest.hexdigest():
             raise ValueError("SHA-256 uyuşmuyor.")
         validate_pdf(self.stream)
         self.stream.close()
+        if destination is not None:
+            os.replace(self.temp, destination)
+            return destination
         # Aynı anda iki istemci kaydetse bile mevcut dosyanın üzerine yazma.
         number = 0
         while True:
