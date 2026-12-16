@@ -32,9 +32,18 @@ class UserRegistryUnitTests(unittest.TestCase):
 
             raw_text = users_path.read_text(encoding="utf-8")
             self.assertNotIn("gizli123", raw_text)
+            self.assertNotIn("password\"", raw_text)
             saved = json.loads(raw_text)["elif"]
             self.assertEqual(len(saved["salt"]), 32)
-            self.assertEqual(len(saved["password_hash"]), 64)
+            self.assertEqual(saved["iterations"], 200_000)
+            self.assertEqual(saved["hash_algorithm"], "PBKDF2-HMAC-SHA256+AES-128-CBC")
+            self.assertTrue(saved["iv"])
+            self.assertTrue(saved["sealed_hash"])
+
+            registry.register_user("ayse", "gizli123")
+            saved_ayse = json.loads(users_path.read_text(encoding="utf-8"))["ayse"]
+            self.assertNotEqual(saved["salt"], saved_ayse["salt"])
+            self.assertNotEqual(saved["sealed_hash"], saved_ayse["sealed_hash"])
 
             reloaded = UserRegistry(users_path)
             self.assertTrue(reloaded.is_registered("ELIF"))
