@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtCore import Qt, QPoint
 from PySide6.QtWidgets import QLabel, QApplication, QPushButton, QFileDialog, QMessageBox
 from server.config import ServerConfig
 from server.relay_server import RelayServer
@@ -28,6 +29,18 @@ class GuiTest(unittest.TestCase):
 
     def test_secure_delivery(self):
         self.check_delivery("secure")
+
+    def test_two_members(self):
+        self.setup_clients("secure", ("Ada", "Ece"))
+        a, b = self.windows
+        a.commands.put("list")
+        self.wait_for(lambda: a.online == {"Ece"})
+        a.groups.create.click()
+        dialog = a.groups.dialog_window
+        dialog.name.setText("İkili")
+        dialog.submit.click()
+        self.wait_for(lambda: all(any(g["members"] == ["Ada", "Ece"]
+                                      for g in w.groups.data.values()) for w in (a, b)))
 
     def test_groups_secure(self):
         self.check_groups("secure")
@@ -95,7 +108,11 @@ class GuiTest(unittest.TestCase):
         for index in range(dialog.users.count()):
             item = dialog.users.item(index)
             if item.text() in ("Ece", "Zeynep"):
-                item.setCheckState(Qt.Checked)
+                rect = dialog.users.visualItemRect(item)
+                for x, checked in [(42, True), (rect.right()-5, False), (12, True)]:
+                    QTest.mouseClick(dialog.users.viewport(), Qt.LeftButton,
+                                     pos=QPoint(x, rect.center().y()))
+                    self.assertEqual(item.checkState(), Qt.Checked if checked else Qt.Unchecked)
         dialog.submit.click()
         self.wait_for(lambda: all(w.groups.list.count() == 1 for w in (a,b,c)))
         self.wait_for(lambda: all(len(next(iter(w.groups.data.values()))["members"]) == 3
@@ -104,10 +121,17 @@ class GuiTest(unittest.TestCase):
         for w in (b,c):
             w.groups.list.setCurrentRow(0)
         self.wait_for(lambda: all(w.submit.isEnabled() for w in (a,b,c)))
-        self.assertFalse(a.pdf.isEnabled())
+        self.assertTrue(a.pdf.isEnabled())
         a.members.click()
         members = a.groups.dialog_window
         self.assertTrue(members.users.item(0).text().startswith("Ada"))
+        def role_button():
+            return members.users.itemWidget(members.users.item(1)).findChild(QPushButton)
+        self.assertFalse(members.users.itemWidget(members.users.item(0)).findChild(QPushButton).isEnabled())
+        role_button().click()
+        self.wait_for(lambda: all(len(w.groups.data[key]["admins"]) == 2 for w in (a,b,c)))
+        role_button().click()
+        self.wait_for(lambda: all(w.groups.data[key]["admins"] == ["Ada"] for w in (a,b,c)))
         members.reject()
         for w, body in [(a,"Merhaba grup"), (b,"Selam")]:
             w.input.setText(body)
@@ -116,12 +140,28 @@ class GuiTest(unittest.TestCase):
                                       for x in (a,b,c)) and "iletildi" in w.history[key][-1][3])
         labels = [x.text() for x in c.scroll.widget().findChildren(QLabel)]
         self.assertTrue(any("Ada" in t and ":" in t for t in labels))
+        path = root / "grup.pdf"
+        data = b"%PDF-1.4\n" + b"x" * 70000 + b"\n%%EOF"
+        path.write_bytes(data)
+        def accept(box):
+            next(btn for btn in box.buttons() if btn.text() == "Gönder").click()
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")), patch.object(QMessageBox, "exec", accept):
+            a.pdf.click()
+        self.wait_for(lambda: all(hasattr(w.history[key][-1][1], "cached") for w in (b, c)))
+        self.wait_for(lambda: a.history[key][-1][1].status == "2 kişiye iletildi")
+        for w in (b, c):
+            card = w.history[key][-1][1]
+            dest = root / (w.me + ".pdf")
+            w.files.download(card, dest)
+            self.wait_for(lambda: card.saved == dest)
+            self.assertEqual(dest.read_bytes(), data)
         self.assertFalse(outsider.groups.data)
         self.assertFalse(outsider.history.get(key))
         c.people.setCurrentRow(0)
         self.wait_for(lambda: c.target == "Ada" and c.pdf.isEnabled())
         self.assertFalse(c.history["Ada"])
         old = c.history[key].copy()
+        old[-1] = ["Ada", "PDF · grup.pdf (önceki oturum)", old[-1][2], ""]
         c.close()
         self.wait_for(lambda: "Zeynep" not in self.server.connected_client_ids())
         new = self.connect_client("Zeynep", mode)
@@ -252,3 +292,8 @@ class GuiTest(unittest.TestCase):
         c.receive()
         self.assertFalse(any(c.history.values()))
         self.assertFalse((root / "Zeynep").exists())
+        for old, name, peer in ((a, "Ada", "Ece"), (b, "Ece", "Ada")):
+            old.close()
+            self.wait_for(lambda: name not in self.server.connected_client_ids())
+            new = self.connect_client(name, mode)
+            self.wait_for(lambda: any("ders notu.pdf" in row[1] for row in new.history[peer]))

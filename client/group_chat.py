@@ -8,8 +8,8 @@ import sqlite3
 from uuid import uuid4
 
 from cryptography.fernet import Fernet, InvalidToken
-from PySide6.QtCore import Qt, QSize, QStandardPaths
-from PySide6.QtWidgets import (QDialog, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtCore import QEvent, Qt, QSize, QStandardPaths
+from PySide6.QtWidgets import (QStyledItemDelegate, QDialog, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QVBoxLayout, QWidget)
 from server.protocol import MessageType as M
 
@@ -82,33 +82,51 @@ class GroupHistory:
             self.db.close()
 
 
+class MemberDelegate(QStyledItemDelegate):
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if not index.flags() & Qt.ItemIsUserCheckable:
+            option.text = ""  # Üye adını rol satırı gösterir.
+
+    def editorEvent(self, event, model, option, index):
+        if (event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton
+                and index.flags() & Qt.ItemIsUserCheckable):
+            state = Qt.Unchecked if Qt.CheckState(index.data(Qt.CheckStateRole)) == Qt.Checked else Qt.Checked
+            return model.setData(index, state.value, Qt.CheckStateRole)
+        return super().editorEvent(event, model, option, index)
+
+
 class GroupDialog(QDialog):
     def __init__(self, parent, online, group=None):
         super().__init__(parent)
         self.setWindowTitle("Grup üyeleri" if group else "Grup oluştur")
-        self.resize(365, 425)
+        self.resize(490 if group else 365, 425)
+        self.group_id = group["group_id"] if group else None
         layout = QVBoxLayout(self)
         self.name = QLineEdit()
         self.name.setMaxLength(60)
         self.name.setPlaceholderText("Grup adı")
         layout.addWidget(self.name)
         self.users = QListWidget()
+        self.users.setItemDelegate(MemberDelegate(self.users))
         members = group["members"] if group else []
         if group:
             self.name.setText(group["group_name"])
             self.name.setReadOnly(True)
-        layout.addWidget(QLabel("Grup üyeleri ve eklenebilecek kişiler" if group else "Üyeleri seç"))
+        layout.addWidget(QLabel("Grup üyeleri ve eklenebilecek kişiler" if group else
+                                "Sen zaten üyesin. Bir kişi seçmen yeterli."))
         layout.addWidget(self.users)
         for user in list(members) + sorted(online.difference(members), key=str.casefold):
             item = QListWidgetItem(user)
             item.setData(Qt.UserRole, user)
             if user in members:
-                item.setText(user + ("  ·  Kurucu" if user == group["creator"] else "  ·  Üye"))
                 item.setFlags(Qt.ItemIsEnabled)
             else:
-                item.setCheckState(Qt.Unchecked)
+                item.setCheckState(Qt.Checked if not group and len(online) == 1 else Qt.Unchecked)
             item.setSizeHint(QSize(0, 38))
             self.users.addItem(item)
+            if user in members:
+                self.show_role(item, group)
         if not online.difference(members):
             layout.addWidget(QLabel("Eklenebilecek çevrim içi kullanıcı yok."))
         buttons = QHBoxLayout()
@@ -124,6 +142,35 @@ class GroupDialog(QDialog):
         self.name.textChanged.connect(self.validate)
         self.users.itemChanged.connect(self.validate)
         self.validate()
+
+    def show_role(self, item, group):
+        panel = self.parentWidget()
+        user = item.data(Qt.UserRole)
+        admins = group.get("admins", [group["creator"]])
+        admin = user in admins
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(8, 2, 6, 2)
+        name = QLabel(user)
+        name.setTextFormat(Qt.PlainText)
+        name.setMinimumWidth(0)
+        layout.addWidget(name, 1)
+        badge = QLabel("Yönetici" if admin else "Üye")
+        colors = "color:#5636bf;background:#ede8ff" if admin else "color:#175795;background:#e1f1ff"
+        badge.setStyleSheet(colors + ";border-radius:8px;padding:3px 8px")
+        layout.addWidget(badge)
+        if panel.client.me in admins and "admins" in group:
+            button = QPushButton("Yetkiyi kaldır" if admin else "Yönetici yap")
+            button.setAutoDefault(False)
+            button.setStyleSheet("padding:4px 9px;font-size:13px")
+            if admin and len(admins) == 1:
+                button.setEnabled(False)
+                button.setToolTip("Önce başka bir yönetici atayın.")
+            button.clicked.connect(lambda: panel.request(
+                M.SET_ADMIN, group_id=self.group_id, member_id=user, enabled=not admin))
+            layout.addWidget(button)
+        item.setSizeHint(QSize(0, max(44, row.sizeHint().height())))
+        self.users.setItemWidget(item, row)
 
     def selected(self):
         items = (self.users.item(i) for i in range(self.users.count()))
@@ -197,9 +244,17 @@ class GroupPanel(QWidget):
                         group["creator"], group["group_name"]]
             self.scopes[key] = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
             c.commands.put(HistoryJob(key, self.scopes[key]))
-        elif len(group["members"]) < len(self.data[key]["members"]):
-            return key  # Sunucu yalnız ekleme yapar. Gecikmiş bildirimi yoksay.
+        elif group.get("revision", len(group["members"])) < self.data[key].get("revision", len(self.data[key]["members"])):
+            return key  # Gecikmiş bildirimi yoksay.
         self.data[key] = group
+        dialog = self.dialog_window
+        if dialog and dialog.group_id == key.id:
+            for i in range(dialog.users.count()):
+                item = dialog.users.item(i)
+                if item.data(Qt.UserRole) in group["members"]:
+                    item.setData(Qt.CheckStateRole, None)
+                    item.setFlags(Qt.ItemIsEnabled)
+                    dialog.show_role(item, group)
         return key
 
     def save(self, key, entry):

@@ -37,7 +37,8 @@ def validate_pdf(stream):
 class Upload:
     """Hedef gönderim başında sabitlenir. /to değişse de aktarım devam eder."""
 
-    def __init__(self, connection, target, path, aes_key=None, *, report=None, snapshot=None):
+    def __init__(self, connection, target, path, aes_key=None, *, report=None, snapshot=None, group_id=None):
+        self.group_id = group_id
         self.snapshot = snapshot
         self.report = report
         self.connection = connection
@@ -54,6 +55,11 @@ class Upload:
         mode = "SECURE" if self.aes_key is not None else "INSECURE"
         fields = dict(msg_id=self.id, target=self.target, mode=mode,
                       filename=self.path.name)
+        start, chunk, end = M.FILE_START, M.FILE_CHUNK, M.FILE_END
+        if self.group_id is not None:
+            del fields["target"]
+            fields["group_id"] = self.group_id
+            start, chunk, end = M.GROUP_FILE_START, M.GROUP_FILE_CHUNK, M.GROUP_FILE_END
         started = False
         sent = 0
         try:
@@ -63,7 +69,7 @@ class Upload:
                 self.size = validate_pdf(stream)
                 if self.cancel.is_set():
                     return
-                self.connection.send(M.FILE_START, total_size=self.size, **fields)
+                self.connection.send(start, total_size=self.size, **fields)
                 started = True
                 digest = hashlib.sha256()
                 index = percent = 0
@@ -73,9 +79,9 @@ class Upload:
                         raise ValueError("Gönderim sırasında dosya kısaldı.")
                     if self.aes_key is not None:
                         iv_b64, payload = encrypt_frame_payload(self.aes_key, block)
-                        self.connection.send(M.FILE_CHUNK, payload, chunk_index=index, iv=iv_b64, **fields)
+                        self.connection.send(chunk, payload, chunk_index=index, iv=iv_b64, **fields)
                     else:
-                        self.connection.send(M.FILE_CHUNK, block, chunk_index=index, **fields)
+                        self.connection.send(chunk, block, chunk_index=index, **fields)
                     if self.snapshot:
                         self.snapshot.stream.write(block)
                     digest.update(block)
@@ -93,7 +99,7 @@ class Upload:
                 if self.snapshot:
                     self.snapshot.stream.flush()
                 self.digest = digest.hexdigest()
-                self.connection.send(M.FILE_END, total_size=sent, sha256=self.digest, **fields)
+                self.connection.send(end, total_size=sent, sha256=self.digest, **fields)
         except (OSError, ValueError) as exc:
             if not self.cancel.is_set():
                 self.cancel.set()
@@ -104,7 +110,7 @@ class Upload:
                 # Protokolde iptal paketi yok. Eksik aktarımı boyut kontrolüyle kapat.
                 if started and sent < self.size:
                     try:
-                        self.connection.send(M.FILE_END, total_size=self.size, **fields)
+                        self.connection.send(end, total_size=self.size, **fields)
                     except OSError:
                         pass
 

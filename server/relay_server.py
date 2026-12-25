@@ -428,6 +428,20 @@ class RelayServer:
             self._handle_create_group(session, header)
             return
 
+        if msg_type == MessageType.SET_ADMIN:
+            member = str(header.get("member_id") or "")
+            mid = header.get("msg_id")
+            try:
+                group = self.groups.set_admin(str(header.get("group_id") or ""),
+                                              session.client_id, member, header.get("enabled"))
+            except GroupError as exc:
+                self._send_error(session, exc.code, exc.detail, msg_id=mid)
+                return
+            send_frame(session.sock, session.send_lock,
+                       make_ack(msg_type, msg_id=mid, **group.to_dict()))
+            self._notify_group(session, group, "ROLE_CHANGED", member)
+            return
+
         if msg_type == MessageType.ADD_MEMBER:
             self._handle_add_member(session, header)
             return
@@ -666,10 +680,13 @@ class RelayServer:
             ),
         )
 
+        self._notify_group(session, group, "MEMBER_ADDED", member_id)
+
+    def _notify_group(self, session, group, event, member_id):
         notify_header = {
             "type": MessageType.GROUP_NOTIFY,
-            "event": "MEMBER_ADDED",
-            "added_by": session.client_id,
+            "event": event,
+            ("added_by" if event == "MEMBER_ADDED" else "changed_by"): session.client_id,
             "member_id": member_id,
             **group.to_dict(),
         }
@@ -783,6 +800,9 @@ class RelayServer:
             plaintext_bytes,
             encrypt_payload=self.is_secure,
         )
+        if (not is_group and session.registered and header.get("halka_pdf")
+                and len(relayed_to) == 1 and header.get("target") == relayed_to[0]):
+            self._save_pdf_offer(session.client_id, relayed_to[0], header, text)
         ack_extra: dict[str, Any] = {"relayed_to": relayed_to}
         if message_id is not None:
             ack_extra["message_id"] = message_id
@@ -794,6 +814,24 @@ class RelayServer:
             session.send_lock,
             make_ack(header["type"], msg_id=msg_id, **ack_extra),
         )
+
+    def _save_pdf_offer(self, sender, peer, header, text):
+        """Yalnız bildirim özetini sakla. Erişim kodu ve dosya parçaları geçmişe girmez."""
+        packet = header
+        if self.is_secure:
+            try:
+                packet = json.loads(text)
+            except (ValueError, RecursionError):
+                return
+        if not isinstance(packet, dict) or packet.get("halka_pdf") != "offer":
+            return
+        name, size = packet.get("filename"), packet.get("total_size")
+        if (not isinstance(name, str) or len(name) > 255 or not name.isprintable()
+                or not name.lower().endswith(".pdf") or type(size) is not int or size <= 0):
+            return
+        copies = {sender: (peer, True), peer: (sender, True)}
+        with self._delivery_lock:
+            self.messages.save(sender, f"PDF · {name} ({size} bayt)", copies, is_group=False)
 
     def _is_storable_text(self, session: ClientSession, header: dict[str, Any], is_group: bool) -> bool:
         """Veritabanına yalnız kayıtlı kullanıcıların gerçek sohbet mesajları yazılır.

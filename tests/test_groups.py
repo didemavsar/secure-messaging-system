@@ -41,6 +41,24 @@ class GroupMessagingTests(unittest.TestCase):
         self.server.stop()
         self._tmp_dir.cleanup()
 
+    def test_admin_permissions(self):
+        from server.groups import GroupError, GroupManager
+
+        groups = GroupManager()
+        gid = groups.create_group("Proje", "Ada").group_id
+        groups.add_member(gid, "Ada", "Ece")
+        for actor, target, enabled, code in [
+            ("Ece", "Ece", True, "NOT_ADMIN"),
+            ("Ada", "Ada", False, "LAST_ADMIN"),
+            ("Ada", "Umut", True, "INVALID_ROLE"),
+        ]:
+            with self.assertRaises(GroupError) as error:
+                groups.set_admin(gid, actor, target, enabled)
+            self.assertEqual(error.exception.code, code)
+        groups.set_admin(gid, "Ada", "Ece", True)
+        result = groups.set_admin(gid, "Ece", "Ada", False)
+        self.assertEqual(result.admins, ["Ece"])
+
     def test_create_group_add_member_and_validations(self) -> None:
         c1 = _connect("127.0.0.1", self.server.port, "ali")
         c2 = _connect("127.0.0.1", self.server.port, "ayse")

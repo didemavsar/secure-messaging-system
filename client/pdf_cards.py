@@ -1,9 +1,12 @@
 """GUI PDF kartları. Sunucu arşivini okuyacak komut olmadığından kaynak
 istemci, istenen parçaları mevcut birebir metin kanalıyla iletir.
 """
+from pathlib import Path
+from server.security import SecurityError
+from .group_chat import GroupKey
 import base64
 import json
-from crypto.key_exchange import encrypt_frame_payload
+from crypto.key_exchange import encrypt_frame_payload, decrypt_frame_payload
 import re
 import time
 import tempfile
@@ -76,6 +79,8 @@ class Cards:
         self.outgoing, self.incoming = {}, {}
         self.serving = set()
         self.active = None
+        self.transfers = {}
+        self.cache = None
 
     def upload(self, card):
         w = self.window
@@ -91,13 +96,16 @@ class Cards:
         if self.active:
             card.update("Başka bir gönderim sürüyor.", failed=True)
             return
-        if card.peer not in w.online:
+        group = isinstance(card.peer, GroupKey)
+        recipients = w.groups.data.get(card.peer, {}).get("members", []) if group else [card.peer]
+        if not w.online.intersection(recipients):
             card.update("Alıcı çevrim dışı.", failed=True)
             return
         events = w.events
         # Sunucu her yüklemeyi hedefe yansıtır. Alıcıya yalnız bildirim gider.
-        card.snapshot = Snapshot()
-        job = Upload(w.connection, w.me, card.source, aes_key=w.aes_key, snapshot=card.snapshot)
+        card.snapshot = None if group else Snapshot()
+        job = Upload(w.connection, w.me, card.source, aes_key=w.aes_key, snapshot=card.snapshot,
+                     group_id=card.peer.id if group else None)
         mid = job.id
         job.report = lambda p: events.put(("upload", (mid, p)))
         self.active = (job, card)
@@ -109,12 +117,16 @@ class Cards:
             job, card = self.active
             if percent is None:
                 self.active = None
-                card.snapshot.close()
+                if card.snapshot:
+                    card.snapshot.close()
                 card.update("PDF okunamadı veya gönderilemedi.", failed=True)
             else:
                 card.update(SENDING, percent)
 
     def expire(self):
+        for key, transfer in list(self.transfers.items()):
+            if time.monotonic() - transfer.updated > TIMEOUT:
+                self.transfers.pop(key).discard()
         if self.active and time.monotonic() - self.active[0].updated > TIMEOUT:
             job, card = self.active
             job.cancel.set()
@@ -127,11 +139,18 @@ class Cards:
             job, card = self.active
             self.active = None
             job.cancel.set()
-            if (h["type"] != M.ACK or h.get("action") != M.FILE_END
+            expected = M.GROUP_FILE_END if job.group_id else M.FILE_END
+            if (h["type"] != M.ACK or h.get("action") != expected
                     or h.get("status") != "OK" or not job.digest
                     or h.get("sha256") != job.digest or h.get("bytes_received") != job.size):
-                card.snapshot.close()
+                if card.snapshot:
+                    card.snapshot.close()
                 card.update("Sunucu kaydı doğrulanamadı.", failed=True)
+                return True
+            if job.group_id:
+                count = len(h.get("relayed_to", []))
+                card.size = job.size
+                card.update(f"{count} kişiye iletildi" if count else "İletilemedi.", failed=not count)
                 return True
             card.token, card.digest, card.size = uuid4().hex, job.digest, job.size
             self.outgoing[card.peer, card.token] = card
@@ -194,15 +213,59 @@ class Cards:
             if card.inbox and h.get("request") == card.request:
                 card.inbox.put(h if op == "block" else None)
 
+    def group_packet(self, h, payload):
+        w = self.window
+        gid, sender, mid = h.get("group_id"), h.get("sender"), h.get("msg_id")
+        if not all(isinstance(v, str) and v for v in (gid, sender, mid)):
+            return
+        peer = GroupKey(gid)
+        if sender not in w.groups.data.get(peer, {}).get("members", []):
+            return
+        key = peer, sender, mid
+        try:
+            if h["type"] == M.GROUP_FILE_START:
+                if key in self.transfers:
+                    raise ValueError
+                if self.cache is None:
+                    self.cache = tempfile.TemporaryDirectory()
+                self.transfers[key] = Download(Path(self.cache.name), h)
+                return
+            transfer = self.transfers.get(key)
+            if transfer is None:
+                return
+            if h["type"] == M.GROUP_FILE_CHUNK:
+                if w.aes_key is not None:
+                    payload = decrypt_frame_payload(w.aes_key, h.get("iv"), payload)
+                transfer.append(h.get("chunk_index"), payload)
+                return
+            path = transfer.finish(h)
+            self.transfers.pop(key).discard()
+            card = Card(peer, transfer.stem + ".pdf", transfer.size)
+            card.cached = path
+            card.digest = transfer.digest.hexdigest()
+            w.record(peer, sender, card)
+        except (ValueError, OSError, SecurityError):
+            if key in self.transfers:
+                self.transfers.pop(key).discard()
+            w.show_error("Grup PDF dosyası alınamadı.")
+
     def download(self, card, path):
         if card.inbox:
             return
         card.inbox = Queue()
         card.update(DOWNLOADING)
+        if isinstance(card.peer, GroupKey):
+            Thread(target=save_cached, args=(self.window.events, card, path), daemon=True).start()
+            return
         self.control(card, "get")
         Thread(target=save, args=(self.window.events, card, card.inbox, path), daemon=True).start()
 
     def close(self):
+        for transfer in self.transfers.values():
+            transfer.discard()
+        self.transfers.clear()
+        if self.cache:
+            self.cache.cleanup()
         if self.active:
             self.active[0].cancel.set()
         for card in self.outgoing.values():
@@ -232,6 +295,23 @@ def serve(conn, card, request, stream, aes_key):
             pass
     finally:
         conn.events.put(("served", (card.peer, card.token)))
+
+
+def save_cached(events, card, destination):
+    result = transfer = None
+    try:
+        transfer = Download(destination.parent, dict(filename=card.name, total_size=card.size))
+        with card.cached.open("rb") as stream:
+            while block := stream.read(BLOCK):
+                if transfer.append(transfer.index, block):
+                    events.put(("saving", (card, transfer.percent)))
+        result = transfer.finish(dict(total_size=card.size, sha256=card.digest), destination)
+    except (OSError, ValueError):
+        pass
+    finally:
+        if transfer:
+            transfer.discard()
+        events.put(("saved", (card, result)))
 
 
 def save(events, card, inbox, destination):
