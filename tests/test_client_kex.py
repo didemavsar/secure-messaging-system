@@ -43,11 +43,11 @@ class KeyExchangeUnitTests(unittest.TestCase):
     def test_frame_payload_encrypt_decrypt_roundtrip(self) -> None:
         key = os.urandom(16)
         plaintext = "ECC ve Diffie-Hellman ile şifreli Türkçe veri!".encode("utf-8")
-        iv_b64, ciphertext = encrypt_frame_payload(key, plaintext)
+        header, ciphertext = encrypt_frame_payload(key, {"type": M.TEXT}, plaintext)
         self.assertNotEqual(ciphertext, plaintext)
-        self.assertEqual(decrypt_frame_payload(key, iv_b64, ciphertext), plaintext)
+        self.assertEqual(decrypt_frame_payload(key, header, ciphertext, from_server=False), plaintext)
 
-    def test_rejects_invalid_dh_challenge_and_missing_iv(self) -> None:
+    def test_rejects_invalid_dh_challenge_and_missing_nonce(self) -> None:
         with self.assertRaises(SecurityError):
             process_key_exchange_challenge(
                 {
@@ -97,7 +97,7 @@ class ClientSecureIntegrationTests(unittest.TestCase):
         while time.monotonic() < deadline:
             if pred():
                 return messages
-            kind, data = conn.events.get(timeout=2.0)
+            kind, data = conn.events.get(timeout=timeout)
             if kind == "pdf":
                 messages.append(data)
             elif kind == "packet":
@@ -146,21 +146,21 @@ class ClientSecureIntegrationTests(unittest.TestCase):
         self.assertTrue(any("Ada: Gizli ECC -> DH mesajı" in m for m in ece_msgs))
 
         pdf_path = self.root / "secure_doc.pdf"
-        pdf_bytes = b"%PDF-1.4\n" + b"S" * 80000 + b"\n%%EOF"
+        pdf_bytes = b"%PDF-1.4\n" + b"S" * (2 * 1024 * 1024) + b"\n%%EOF"
         pdf_path.write_bytes(pdf_bytes)
         handle_line(f'/pdf "{pdf_path}"', ada_state, ada_conn)
 
         ada_pdf_msgs = self._drain_until(
             ada_conn,
             ada_state,
-            lambda: ada_state.files.upload is not None and ada_state.files.upload.cancel.is_set(),
+            lambda: ada_state.files.upload is not None and ada_state.files.upload.cancel.is_set(), timeout=120,
         )
         self.assertTrue(any("[ACK] Sunucu PDF'yi doğruladı" in m for m in ada_pdf_msgs))
 
         ece_pdf_msgs = self._drain_until(
             ece_conn,
             ece_state,
-            lambda: bool(list((self.root / "Ece").glob("*.pdf"))),
+            lambda: bool(list((self.root / "Ece").glob("*.pdf"))), timeout=120,
         )
         self.assertTrue(any("SHA-256 doğrulandı" in m for m in ece_pdf_msgs))
         self.assertEqual([p.read_bytes() for p in (self.root / "Ece").glob("*.pdf")], [pdf_bytes])

@@ -1,6 +1,6 @@
 """Kütüphanesiz (manuel) AES-128 uygulaması (FIPS 197)."""
 
-import os
+import hmac
 
 
 def _gf_mul(a: int, b: int) -> int:
@@ -175,66 +175,72 @@ def decrypt_block(block: bytes, round_keys: list[bytes]) -> bytes:
     return _state_to_bytes(state)
 
 
-def pkcs7_pad(data: bytes, block_size: int = 16) -> bytes:
-    pad_len = block_size - (len(data) % block_size)
-    return data + bytes([pad_len] * pad_len)
+# Eğitim amaçlıdır. Python AES ve alan işlemleri sabit zaman garantisi vermez.
+def gf128_mul(x, y):
+    """GF(2^128) çarpımında toplama XOR, indirgeme polinomu x^128+x^7+x^2+x+1."""
+    result = 0
+    for bit in range(127, -1, -1):
+        if x & (1 << bit):
+            result ^= y
+        # GCM bit sıralamasında sağa kaydırma x ile çarpar.
+        y = (y >> 1) ^ (0xe1000000000000000000000000000000 if y & 1 else 0)
+    return result
 
 
-def pkcs7_unpad(data: bytes, block_size: int = 16) -> bytes:
-    if not data or len(data) % block_size != 0:
-        raise ValueError("Geçersiz PKCS#7 blok uzunluğu.")
-    pad_len = data[-1]
-    if pad_len < 1 or pad_len > block_size or data[-pad_len:] != bytes([pad_len] * pad_len):
-        raise ValueError("Geçersiz PKCS#7 dolgu baytları.")
-    return data[:-pad_len]
+def ghash(h, aad, ciphertext):
+    """AAD ve şifreli metni ayrı ayrı sıfırla tamamlar, bit uzunluklarını bağlar."""
+    acc = 0
+    for data in (aad, ciphertext):
+        for i in range(0, len(data), 16):
+            block = data[i:i+16].ljust(16, bytes(1))
+            acc = gf128_mul(acc ^ int.from_bytes(block, "big"), h)
+    lengths = (len(aad) * 8 << 64) | (len(ciphertext) * 8)
+    return gf128_mul(acc ^ lengths, h).to_bytes(16, "big")
 
 
-def aes128_ecb_encrypt(key: bytes, plaintext: bytes, use_padding: bool = True) -> bytes:
-    round_keys = expand_key(key)
-    data = pkcs7_pad(plaintext) if use_padding else plaintext
-    if len(data) % 16 != 0:
-        raise ValueError("Padding kapalıyken veri 16 byte'ın katı olmalıdır.")
-    return b"".join(encrypt_block(data[i : i + 16], round_keys) for i in range(0, len(data), 16))
+def _ctr(keys, nonce, data):
+    """J0'ın son 32 bitini artırıp şifreler. XOR son kısa blokta da dolgusuzdur."""
+    out = bytearray()
+    for counter, offset in enumerate(range(0, len(data), 16), 2):
+        stream = encrypt_block(nonce + counter.to_bytes(4, "big"), keys)
+        out.extend(_xor_bytes(data[offset:offset+16], stream))
+    return bytes(out)
 
 
-def aes128_ecb_decrypt(key: bytes, ciphertext: bytes, use_padding: bool = True) -> bytes:
-    if not ciphertext or len(ciphertext) % 16 != 0:
-        raise ValueError("Şifreli metin 16 byte'ın katı olmalıdır.")
-    round_keys = expand_key(key)
-    plain = b"".join(decrypt_block(ciphertext[i : i + 16], round_keys) for i in range(0, len(ciphertext), 16))
-    return pkcs7_unpad(plain) if use_padding else plain
+def _tag(keys, nonce, aad, ciphertext):
+    """H = AES(0) ile bulunan GHASH değerini AES(J0) ile maskeler."""
+    h = int.from_bytes(encrypt_block(bytes(16), keys), "big")
+    mask = encrypt_block(nonce + (1).to_bytes(4, "big"), keys)
+    return _xor_bytes(mask, ghash(h, aad, ciphertext))
 
 
-def aes128_cbc_encrypt(key: bytes, plaintext: bytes, iv: bytes | None = None) -> tuple[bytes, bytes]:
-    if iv is None:
-        iv = os.urandom(16)
-    if len(iv) != 16:
-        raise ValueError("IV uzunluğu 16 byte olmalıdır.")
-
-    round_keys = expand_key(key)
-    padded = pkcs7_pad(plaintext)
-    prev = iv
-    chunks: list[bytes] = []
-    for i in range(0, len(padded), 16):
-        xored = _xor_bytes(padded[i : i + 16], prev)
-        enc = encrypt_block(xored, round_keys)
-        chunks.append(enc)
-        prev = enc
-    return iv, b"".join(chunks)
+def _keys(key, nonce, data, aad):
+    """96 bit nonce ve GCM sayaç sınırlarını denetler."""
+    if len(key) != 16 or len(nonce) != 12:
+        raise ValueError("AES-128-GCM için 16 bayt anahtar ve 12 bayt nonce gerekir.")
+    if len(data) > (2**32 - 2) * 16 or len(aad) >= 2**61:
+        raise ValueError("GCM uzunluk sınırı aşıldı.")
+    return expand_key(key)
 
 
-def aes128_cbc_decrypt(key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
-    if len(iv) != 16:
-        raise ValueError("IV uzunluğu 16 byte olmalıdır.")
-    if not ciphertext or len(ciphertext) % 16 != 0:
-        raise ValueError("Şifreli metin boş olamaz ve 16 byte'ın katı olmalıdır.")
+def aes128_gcm_encrypt(key, nonce, plaintext, aad=b""):
+    """Her anahtar için benzersiz nonce ile şifreli metin ve tam etiket üretir."""
+    keys = _keys(key, nonce, plaintext, aad)
+    ciphertext = _ctr(keys, nonce, plaintext)
+    return ciphertext, _tag(keys, nonce, aad, ciphertext)
 
-    round_keys = expand_key(key)
-    prev = iv
-    chunks: list[bytes] = []
-    for i in range(0, len(ciphertext), 16):
-        block = ciphertext[i : i + 16]
-        dec = decrypt_block(block, round_keys)
-        chunks.append(_xor_bytes(dec, prev))
-        prev = block
-    return pkcs7_unpad(b"".join(chunks))
+
+def aes128_gcm_decrypt(key, nonce, ciphertext, tag, aad=b""):
+    """Etiketi sabit zamanda karşılaştırır, ancak doğrulanırsa CTR uygular."""
+    keys = _keys(key, nonce, ciphertext, aad)
+    if len(tag) != 16 or not hmac.compare_digest(_tag(keys, nonce, aad, ciphertext), tag):
+        raise ValueError("GCM etiketi doğrulanamadı.")
+    return _ctr(keys, nonce, ciphertext)
+
+
+# Aynı işlemin kütüphaneyle gösterimi (çalıştırılmaz).
+# from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+# aes = AESGCM(key)
+# sealed = aes.encrypt(nonce, plaintext, aad)
+# ciphertext, tag = sealed[:-16], sealed[-16:]
+# plaintext = aes.decrypt(nonce, ciphertext + tag, aad)

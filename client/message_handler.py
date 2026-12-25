@@ -3,7 +3,6 @@ from datetime import datetime
 from crypto.key_exchange import (
     SUPPORTED_KEX_ALGORITHMS,
     decrypt_frame_payload,
-    encrypt_frame_payload,
     process_key_exchange_challenge,
 )
 from server.protocol import KeyExchangeAlgorithm, MessageType
@@ -34,6 +33,7 @@ class MessageHandler:
         self._connection = connection
         msg_id = connection.send(action, payload, **fields)
         fields.pop("password", None)
+        fields.pop("aes_key", None)
         self.pending[msg_id] = (action, fields)
         return msg_id
 
@@ -46,20 +46,12 @@ class MessageHandler:
         return self.request(connection, MessageType.KEY_EXCHANGE_INIT, algorithm=algo)
 
     def send_text(self, connection, target, text):
-        """Sunucu moduna göre düz metin veya AES-128-CBC şifreli metin gönderir."""
+        """Sunucu moduna göre düz metin veya AES-128-GCM şifreli metin gönderir."""
         data = text.encode("utf-8")
         if self.server_mode == "secure":
             if self.aes_key is None:
                 raise ValueError("Önce anahtar dağıtımı tamamlanmalıdır.")
-            iv_b64, ciphertext = encrypt_frame_payload(self.aes_key, data)
-            return self.request(
-                connection,
-                MessageType.TEXT,
-                ciphertext,
-                mode="SECURE",
-                iv=iv_b64,
-                target=target,
-            )
+            return self.request(connection, MessageType.TEXT, data, aes_key=self.aes_key, target=target)
         return self.request(connection, MessageType.TEXT, data, mode="INSECURE", target=target)
 
     def handle_packet(self, header, payload):
@@ -76,11 +68,11 @@ class MessageHandler:
             if self.username is not None or "target" in header or "group_id" in header:
                 if not addressed_to(header, self.username):
                     return None
-            if header.get("mode") == "SECURE":
+            if self.server_mode == "secure" or header.get("mode") == "SECURE":
                 if self.aes_key is None:
                     return "[HATA] Şifreli mesaj için AES anahtarı hazır değil."
                 try:
-                    payload = decrypt_frame_payload(self.aes_key, header.get("iv"), payload)
+                    payload = decrypt_frame_payload(self.aes_key, header, payload)
                 except SecurityError as exc:
                     return f"[HATA] {exc.detail}"
             return chat_line(header["sender"], payload.decode("utf-8", "replace"))

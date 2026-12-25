@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from crypto.key_exchange import decrypt_frame_payload, encrypt_frame_payload
+from crypto.key_exchange import decrypt_frame_payload
 from server.protocol import MessageType as M
 from server.security import SecurityError
 from .direct import is_peer
@@ -53,7 +53,7 @@ class Upload:
 
     def run(self):
         mode = "SECURE" if self.aes_key is not None else "INSECURE"
-        fields = dict(msg_id=self.id, target=self.target, mode=mode,
+        fields = dict(msg_id=self.id, aes_key=self.aes_key, target=self.target, mode=mode,
                       filename=self.path.name)
         start, chunk, end = M.FILE_START, M.FILE_CHUNK, M.FILE_END
         if self.group_id is not None:
@@ -77,11 +77,7 @@ class Upload:
                     block = stream.read(min(CHUNK_SIZE, self.size - sent))
                     if not block:
                         raise ValueError("Gönderim sırasında dosya kısaldı.")
-                    if self.aes_key is not None:
-                        iv_b64, payload = encrypt_frame_payload(self.aes_key, block)
-                        self.connection.send(chunk, payload, chunk_index=index, iv=iv_b64, **fields)
-                    else:
-                        self.connection.send(chunk, block, chunk_index=index, **fields)
+                    self.connection.send(chunk, block, chunk_index=index, **fields)
                     if self.snapshot:
                         self.snapshot.stream.write(block)
                     digest.update(block)
@@ -242,6 +238,10 @@ class FileManager:
             return "[HATA] Eksik PDF aktarım kimliği."
         key = sender, msg_id
         try:
+            if self.aes_key is not None:
+                payload = decrypt_frame_payload(self.aes_key, header, payload)
+            elif header.get("mode") == "SECURE":
+                raise ValueError("AES anahtarı eksik.")
             if header["type"] == M.FILE_START:
                 UUID(msg_id)
                 if key in self.downloads:
@@ -252,19 +252,11 @@ class FileManager:
             if not transfer:
                 return
             if header["type"] == M.FILE_CHUNK:
-                chunk_data = payload
-                if header.get("mode") == "SECURE":
-                    if self.aes_key is None:
-                        raise ValueError("Şifreli dosya parçası için AES anahtarı hazır değil.")
-                    try:
-                        chunk_data = decrypt_frame_payload(self.aes_key, header.get("iv"), payload)
-                    except SecurityError as exc:
-                        raise ValueError(exc.detail) from exc
-                return transfer.append(header.get("chunk_index"), chunk_data)
+                return transfer.append(header.get("chunk_index"), payload)
             path = transfer.finish(header)
             self._remove(key)
             return f"[PDF] {sender} gönderdi. SHA-256 doğrulandı: {path}"
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, SecurityError) as exc:
             self._remove(key)
             return f"[HATA] PDF alınamadı: {exc}"
 

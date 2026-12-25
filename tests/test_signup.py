@@ -21,6 +21,20 @@ def _connected_after_close(server: RelayServer) -> list[str]:
 
 
 class UserRegistryUnitTests(unittest.TestCase):
+    def test_legacy_record_preserved_but_rejected(self):
+        """Eski biçimdeki sabit örnek kayıt yeni kullanıcı eklendiğinde de korunur."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "users.json"
+            old = dict(username="elif", iterations=200000, peppered=False, salt="00"*16,
+                       hash_algorithm="PBKDF2-HMAC-SHA256+AES-128-CBC",
+                       iv="AAAAAAAAAAAAAAAAAAAAAA==",
+                       sealed_hash="75HjjcwNAjlKcCdG/udJ5AnsPzoMCbMalPdJkkeB/48RPt3LIL7lGJYBjL8LVmEv")
+            path.write_text(json.dumps({"elif": old}))
+            registry = UserRegistry(path)
+            self.assertIsNone(registry.authenticate("elif", "gizli123"))
+            registry.register_user("ayse", "gizli123")
+            self.assertEqual(json.loads(path.read_text())["elif"], old)
+
     def test_register_user_persists_hashed_password_and_reloads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             users_path = Path(tmp) / "users.json"
@@ -37,17 +51,20 @@ class UserRegistryUnitTests(unittest.TestCase):
             saved = json.loads(raw_text)["elif"]
             self.assertEqual(len(saved["salt"]), 32)
             self.assertEqual(saved["iterations"], 200_000)
-            self.assertEqual(saved["hash_algorithm"], "PBKDF2-HMAC-SHA256+AES-128-CBC")
-            self.assertTrue(saved["iv"])
-            self.assertTrue(saved["sealed_hash"])
+            self.assertEqual(saved["hash_algorithm"], "PBKDF2-HMAC-SHA256")
+            self.assertEqual(len(bytes.fromhex(saved["password_hash"])), 32)
+            self.assertTrue({"nonce", "tag", "sealed_hash"}.isdisjoint(saved))
+            self.assertFalse((Path(tmp) / ".users.key").exists())
 
             registry.register_user("ayse", "gizli123")
             saved_ayse = json.loads(users_path.read_text(encoding="utf-8"))["ayse"]
             self.assertNotEqual(saved["salt"], saved_ayse["salt"])
-            self.assertNotEqual(saved["sealed_hash"], saved_ayse["sealed_hash"])
+            self.assertNotEqual(saved["password_hash"], saved_ayse["password_hash"])
 
             reloaded = UserRegistry(users_path)
             self.assertTrue(reloaded.is_registered("ELIF"))
+            self.assertEqual(reloaded.authenticate("ELIF", "gizli123"), "elif")
+            self.assertIsNone(reloaded.authenticate("elif", "wrong"))
 
     def test_validations_and_duplicate_rejections(self) -> None:
         registry = UserRegistry()

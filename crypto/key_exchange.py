@@ -10,7 +10,8 @@ from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_paddin
 from kyber_py.ml_kem import ML_KEM_768
 
 from server.protocol import KeyExchangeAlgorithm
-from server.security import SecurityError, aes128_decrypt, aes128_encrypt, derive_aes128_key
+from server.security import (SecurityError, SessionKey, decrypt_frame_payload,
+                             encrypt_frame_payload, derive_aes128_key)
 
 SUPPORTED_KEX_ALGORITHMS = (
     KeyExchangeAlgorithm.ECDH,
@@ -121,21 +122,4 @@ def process_key_exchange_challenge(
 
     if len(aes_key) != 16:
         raise SecurityError("INVALID_AES_KEY", "Üretilen AES-128 anahtarı 16 byte olmalıdır.")
-    return aes_key, finish_fields
-
-
-def encrypt_frame_payload(aes_key: bytes, plaintext: bytes) -> tuple[str, bytes]:
-    """Veriyi AES-128-CBC (PKCS#7) ile şifreler; (base64_iv, ciphertext) döner."""
-    iv, ciphertext = aes128_encrypt(aes_key, plaintext)
-    return base64.b64encode(iv).decode("ascii"), ciphertext
-
-
-def decrypt_frame_payload(aes_key: bytes, iv_b64: Any, ciphertext: bytes) -> bytes:
-    """Base64 IV ve şifreli gövdeyi AES-128-CBC (PKCS#7) ile çözer."""
-    if not isinstance(iv_b64, str) or not iv_b64:
-        raise SecurityError("INVALID_IV", "Şifreli pakette 'iv' alanı zorunludur.")
-    try:
-        iv = base64.b64decode(iv_b64.encode("ascii"))
-    except Exception as exc:
-        raise SecurityError("INVALID_IV", f"IV base64 çözülemedi: {exc}") from exc
-    return aes128_decrypt(aes_key, iv, ciphertext)
+    return SessionKey(aes_key), finish_fields

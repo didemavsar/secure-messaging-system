@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (QApplication, QWidget, QStackedWidget, QVBoxLayou
 from crypto.key_exchange import (
     SUPPORTED_KEX_ALGORITHMS,
     decrypt_frame_payload,
-    encrypt_frame_payload,
     process_key_exchange_challenge,
 )
 from pathlib import Path
@@ -226,8 +225,7 @@ def network(host, port, user, commands, events, password):
                 else:
                     action, address = M.TEXT, {"target": target}
                 if aes_key is not None:
-                    iv_b64, ciphertext = encrypt_frame_payload(aes_key, body.encode("utf-8"))
-                    mid = conn.send(action, ciphertext, **address, mode="SECURE", iv=iv_b64)
+                    mid = conn.send(action, body.encode(), **address, aes_key=aes_key)
                 else:
                     mid = conn.send(action, body.encode(), **address, mode="INSECURE")
                 events.put(("sent", (mid, target, entry)))
@@ -855,7 +853,7 @@ class Client(QStackedWidget):
             if h.get("mode") != "SECURE":
                 return
             try:
-                payload = decrypt_frame_payload(self.aes_key, h.get("iv"), payload)
+                payload = decrypt_frame_payload(self.aes_key, h, payload)
             except SecurityError:
                 self.show_error("Mesaj çözülemedi.")
                 return
@@ -896,7 +894,7 @@ class Client(QStackedWidget):
             if self.aes_key is not None:
                 if h.get("mode") != "SECURE":
                     return
-                payload = decrypt_frame_payload(self.aes_key, h.get("iv"), payload)
+                payload = decrypt_frame_payload(self.aes_key, h, payload)
             messages = json.loads(payload)["messages"]
         except (SecurityError, ValueError, KeyError, TypeError):
             self.show_error("Mesaj geçmişi çözülemedi.")

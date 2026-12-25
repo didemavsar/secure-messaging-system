@@ -1,6 +1,5 @@
-"""Kullanıcı kayıt (üye olma) deposu; parolaları Salt + Pepper + PBKDF2-SHA256 ve AES-128 ile saklar."""
+"""Salt, isteğe bağlı pepper ve PBKDF2-HMAC-SHA256 ile parola saklama."""
 
-import base64
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -10,12 +9,9 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from server.security import aes128_encrypt, aes128_decrypt, SecurityError
-
-
 RESERVED_USERNAMES = frozenset({"auto", "other"})
 PBKDF2_ITERATIONS = 200_000
-HASH_ALGORITHM = "PBKDF2-HMAC-SHA256+AES-128-CBC"
+HASH_ALGORITHM = "PBKDF2-HMAC-SHA256"
 
 
 class UserRegistrationError(Exception):
@@ -44,44 +40,19 @@ def _restrict_permissions(path: Path) -> None:
 
 
 class UserRegistry:
-    """Kullanıcı adı ve şifre ile yeni üye kaydını thread-safe ve şifreli özetle yönetir."""
-
     def __init__(
         self,
         storage_path: Path | None = None,
         pepper: str | bytes | None = None,
-        db_key: bytes | None = None,
     ) -> None:
         self.storage_path = storage_path
         env_pepper = os.environ.get("SMS_PASSWORD_PEPPER", "")
         raw_pepper = env_pepper if pepper is None else pepper
         self._pepper = raw_pepper.encode("utf-8") if isinstance(raw_pepper, str) else bytes(raw_pepper)
-        self._db_key = db_key or self._load_or_create_db_key()
-        if len(self._db_key) != 16:
-            raise ValueError("Veritabanı mühürleme anahtarı 16 byte olmalıdır.")
         self._lock = threading.Lock()
         self._users: dict[str, dict[str, Any]] = {}
         if self.storage_path is not None:
             self._load()
-
-    def _load_or_create_db_key(self) -> bytes:
-        env_key_hex = os.environ.get("SMS_USERS_DB_KEY", "").strip()
-        if env_key_hex:
-            return bytes.fromhex(env_key_hex)
-        if self.storage_path is None:
-            return os.urandom(16)
-
-        key_path = self.storage_path.with_name(f".{self.storage_path.stem}.key")
-        if key_path.is_file():
-            return bytes.fromhex(key_path.read_text(encoding="ascii").strip())
-
-        if self.storage_path.is_file() and self.storage_path.read_text(encoding="utf-8").strip() not in ("", "{}"):
-            raise ValueError("Kullanıcı anahtarı eksik. Özgün .users.key veya SMS_USERS_DB_KEY gerekli.")
-        key = os.urandom(16)
-        key_path.parent.mkdir(parents=True, exist_ok=True)
-        key_path.write_text(key.hex(), encoding="ascii")
-        _restrict_permissions(key_path)
-        return key
 
     def _load(self) -> None:
         assert self.storage_path is not None
@@ -151,7 +122,6 @@ class UserRegistry:
 
         salt = os.urandom(16)
         digest = _hash_password(valid_pass, salt, self._pepper)
-        iv, sealed_digest = aes128_encrypt(self._db_key, digest)
         created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
         with self._lock:
@@ -163,8 +133,7 @@ class UserRegistry:
             self._users[key] = {
                 "username": clean_user,
                 "salt": salt.hex(),
-                "iv": base64.b64encode(iv).decode("ascii"),
-                "sealed_hash": base64.b64encode(sealed_digest).decode("ascii"),
+                "password_hash": digest.hex(),
                 "hash_algorithm": HASH_ALGORITHM,
                 "iterations": PBKDF2_ITERATIONS,
                 "peppered": bool(self._pepper),
@@ -187,11 +156,12 @@ class UserRegistry:
         try:
             salt = bytes.fromhex(record["salt"]) if record else bytes(16)
             digest = _hash_password(password, salt, self._pepper if record and record["peppered"] else b"")
-            if record and record["iterations"] == PBKDF2_ITERATIONS:
-                expected = aes128_decrypt(self._db_key, base64.b64decode(record["iv"]),
-                                          base64.b64decode(record["sealed_hash"]))
+            if (record and record["hash_algorithm"] == HASH_ALGORITHM
+                    and record["iterations"] == PBKDF2_ITERATIONS
+                    and record["username"].casefold() == username.strip().casefold()):
+                expected = bytes.fromhex(record["password_hash"])
                 if hmac.compare_digest(expected, digest):
                     return record["username"]
-        except (SecurityError, KeyError, ValueError, TypeError):
+        except (KeyError, ValueError, TypeError):
             return None
         return None

@@ -6,7 +6,7 @@ from server.security import SecurityError
 from .group_chat import GroupKey
 import base64
 import json
-from crypto.key_exchange import encrypt_frame_payload, decrypt_frame_payload
+from crypto.key_exchange import decrypt_frame_payload
 import re
 import time
 import tempfile
@@ -68,9 +68,8 @@ def send_packet(conn, peer, op, token, aes_key, msg_id=None, **fields):
         conn.send(M.TEXT, target=peer, mode="INSECURE", msg_id=mid, **packet)
     else:
         # Başlık şifrelenmez. Dosya içeriğini ve erişim bilgisini gövdede taşı.
-        iv, encrypted = encrypt_frame_payload(aes_key, json.dumps(packet).encode())
-        conn.send(M.TEXT, encrypted, target=peer, mode="SECURE", msg_id=mid,
-                  halka_pdf=True, iv=iv)
+        conn.send(M.TEXT, json.dumps(packet).encode(), target=peer, aes_key=aes_key,
+                  msg_id=mid, halka_pdf=True)
 
 
 class Cards:
@@ -223,6 +222,10 @@ class Cards:
             return
         key = peer, sender, mid
         try:
+            if w.aes_key is not None:
+                payload = decrypt_frame_payload(w.aes_key, h, payload)
+            elif h.get("mode") == "SECURE":
+                raise ValueError
             if h["type"] == M.GROUP_FILE_START:
                 if key in self.transfers:
                     raise ValueError
@@ -234,8 +237,6 @@ class Cards:
             if transfer is None:
                 return
             if h["type"] == M.GROUP_FILE_CHUNK:
-                if w.aes_key is not None:
-                    payload = decrypt_frame_payload(w.aes_key, h.get("iv"), payload)
                 transfer.append(h.get("chunk_index"), payload)
                 return
             path = transfer.finish(h)

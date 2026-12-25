@@ -1,18 +1,17 @@
 import base64
 from dataclasses import dataclass, field
 import hashlib
-# import os
 import secrets
+import json
+import threading
 import time
 from typing import Any
 
 from cryptography.hazmat.primitives import hashes, serialization
-# from cryptography.hazmat.primitives import padding as sym_padding
 from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_padding, rsa
-# from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from kyber_py.ml_kem import ML_KEM_768
 
-from server.protocol import KeyExchangeAlgorithm
+from server.protocol import KeyExchangeAlgorithm, utc_now_iso
 
 
 _DH_2048_P_HEX = (
@@ -47,39 +46,66 @@ def key_fingerprint(aes_key: bytes) -> str:
     return hashlib.sha256(aes_key).hexdigest()[:16]
 
 
-def aes128_encrypt(aes_key: bytes, plaintext: bytes) -> tuple[bytes, bytes]:
-    if len(aes_key) != 16:
-        raise SecurityError("INVALID_AES_KEY", "AES-128 anahtarı 16 byte olmalıdır.")
-    # crypto.__init__ de server.security yüklediğinden yerel import kullanılır.
-    from crypto.manual_aes import aes128_cbc_encrypt
-
-    # Eski kütüphane sürümü (karşılaştırma için crypto/compare_aes.py).
-    # iv = os.urandom(16)
-    # padder = sym_padding.PKCS7(128).padder()
-    # padded = padder.update(plaintext) + padder.finalize()
-    # cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
-    # encryptor = cipher.encryptor()
-    # ciphertext = encryptor.update(padded) + encryptor.finalize()
-    # return iv, ciphertext
-    return aes128_cbc_encrypt(aes_key, plaintext)
+# Oturum anahtarları her değişimde yenilenir. Tüm iş parçacıkları ve
+# bağlantılar aynı sayacı paylaşır. En yüksek bit iki yönü ayırır.
+_nonce_lock = threading.Lock()
+_nonce_start = secrets.randbits(95)
+_nonce_count = 0
 
 
-def aes128_decrypt(aes_key: bytes, iv: bytes, ciphertext: bytes) -> bytes:
-    if len(aes_key) != 16:
-        raise SecurityError("INVALID_AES_KEY", "AES-128 anahtarı 16 byte olmalıdır.")
-    if len(iv) != 16:
-        raise SecurityError("INVALID_IV", "IV uzunluğu 16 byte olmalıdır.")
-    from crypto.manual_aes import aes128_cbc_decrypt
+class SessionKey(bytes):
+    """Anahtar baytlarını değiştirmeden oturuma ait doğrulanmış nonce değerlerini izler."""
 
+    def __init__(self, key):
+        # Her uçta tek alıcı vardır. Eşzamanlı gönderiler sıra dışı gelebilir.
+        self.received = set()
+
+
+def _next_nonce(from_server):
+    """Rastgele başlangıçtan itibaren 95 bitlik alanı tekrarsız dolaşır."""
+    global _nonce_count
+    with _nonce_lock:
+        if _nonce_count >= 2**95:
+            raise SecurityError("NONCE_LIMIT", "Nonce alanı tükendi.")
+        value = (_nonce_start + _nonce_count) % 2**95
+        _nonce_count += 1
+    return (value | (int(from_server) << 95)).to_bytes(12, "big")
+
+
+def _aad(header):
+    """Etiket dışındaki tüm başlığı iki uçta aynı JSON baytlarına dönüştürür."""
+    fields = {k: v for k, v in header.items() if k != "tag"}
+    return json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def encrypt_frame_payload(key, header, plaintext=b"", *, from_server=False):
+    """Boyut, zaman, yön, alıcı ve dosya bilgilerini şifreli gövdeye bağlar."""
+    from crypto.manual_aes import aes128_gcm_encrypt
+    nonce = _next_nonce(from_server)
+    out = dict(header, mode="SECURE", size=len(plaintext), timestamp=utc_now_iso(),
+               nonce=base64.b64encode(nonce).decode("ascii"))
+    ciphertext, tag = aes128_gcm_encrypt(key, nonce, plaintext, _aad(out))
+    out["tag"] = base64.b64encode(tag).decode("ascii")
+    return out, ciphertext
+
+
+def decrypt_frame_payload(key, header, ciphertext, *, from_server=True):
+    """Yön ve etiketi denetler, doğrulanmamış gövdeyi uygulamaya iletmez."""
+    from crypto.manual_aes import aes128_gcm_decrypt
     try:
-        # cipher = Cipher(algorithms.AES(aes_key), modes.CBC(iv))
-        # decryptor = cipher.decryptor()
-        # padded = decryptor.update(ciphertext) + decryptor.finalize()
-        # unpadder = sym_padding.PKCS7(128).unpadder()
-        # return unpadder.update(padded) + unpadder.finalize()
-        return aes128_cbc_decrypt(aes_key, iv, ciphertext)
-    except ValueError as exc:
-        raise SecurityError("DECRYPTION_FAILED", f"AES-128 çözme hatası: {exc}") from exc
+        nonce = base64.b64decode(header["nonce"], validate=True)
+        tag = base64.b64decode(header["tag"], validate=True)
+        if (len(nonce) != 12 or nonce[0] >> 7 != from_server
+                or header["mode"] != "SECURE" or header["size"] != len(ciphertext)):
+            raise ValueError
+        plaintext = aes128_gcm_decrypt(key, nonce, ciphertext, tag, _aad(header))
+        if isinstance(key, SessionKey):
+            if nonce in key.received:
+                raise ValueError
+            key.received.add(nonce)
+        return plaintext
+    except (ValueError, KeyError, TypeError) as exc:
+        raise SecurityError("AUTH_FAILED", "GCM paketi doğrulanamadı.") from exc
 
 
 @dataclass
@@ -225,4 +251,4 @@ def finish_server_key_exchange(
         "packet_bytes": pending.challenge_bytes + finish_frame_bytes,
         "key_fingerprint": key_fingerprint(aes_key),
     }
-    return aes_key, metrics
+    return SessionKey(aes_key), metrics

@@ -151,7 +151,7 @@ def _history(sock: socket.socket, aes_key: bytes | None = None) -> tuple[dict, l
     assert header["type"] == MessageType.ACK and header["action"] == MessageType.HISTORY, header
     if aes_key is not None:
         assert header["mode"] == "SECURE"
-        payload = decrypt_frame_payload(aes_key, header["iv"], payload)
+        payload = decrypt_frame_payload(aes_key, header, payload)
     return header, json.loads(payload)["messages"]
 
 
@@ -331,14 +331,9 @@ class SecureServerHistoryTests(unittest.TestCase):
         ece.close()
         try:
             ada_key = self._kex(ada)
-            iv, ciphertext = encrypt_frame_payload(ada_key, "gizli not".encode("utf-8"))
+            header = {"type": MessageType.TEXT, "target": "Ece", "msg_id": "s"}
             _wait_offline(self.server, "Ece")
-            ada.sendall(
-                encode_frame(
-                    {"type": MessageType.TEXT, "target": "Ece", "mode": "SECURE", "iv": iv, "msg_id": "s"},
-                    ciphertext,
-                )
-            )
+            ada.sendall(encode_frame(*encrypt_frame_payload(ada_key, header, b"gizli not")))
             ack, _ = read_frame(ada)
             self.assertEqual(ack["stored_for"], ["Ece"])
 
@@ -352,7 +347,7 @@ class SecureServerHistoryTests(unittest.TestCase):
                 ece.sendall(encode_frame({"type": MessageType.HISTORY, "msg_id": "hist"}))
                 header, raw = read_frame(ece)
                 self.assertNotIn("gizli not".encode("utf-8"), raw)
-                messages = json.loads(decrypt_frame_payload(ece_key, header["iv"], raw))["messages"]
+                messages = json.loads(decrypt_frame_payload(ece_key, header, raw))["messages"]
                 self.assertEqual([m["body"] for m in messages], ["gizli not"])
                 self.assertTrue(messages[0]["unread"])
             finally:

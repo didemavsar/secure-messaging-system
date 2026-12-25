@@ -15,7 +15,7 @@ from kyber_py.ml_kem import ML_KEM_768
 from server.config import ServerConfig
 from server.protocol import KeyExchangeAlgorithm, MessageType, encode_frame, read_frame
 from server.relay_server import RelayServer
-from server.security import aes128_decrypt, aes128_encrypt, derive_aes128_key
+from server.security import decrypt_frame_payload, encrypt_frame_payload, derive_aes128_key
 
 
 SAMPLE_PDF = b"%PDF-1.4\n1 0 obj<< /Type /Catalog >>endobj\n%%EOF\n" * 600
@@ -77,6 +77,11 @@ def _client_key_exchange(sock: socket.socket, algorithm: str) -> tuple[bytes, di
     return aes_key, ack_h
 
 
+def _secure_frame(key, header, data=b""):
+    """Gerçek istemciyle aynı doğrulanmış çerçeveyi üretir."""
+    return encode_frame(*encrypt_frame_payload(key, header, data))
+
+
 def _connect_secure(host: str, port: int, client_id: str, algorithm: str) -> tuple[socket.socket, bytes, dict]:
     sock = logged_in(port, client_id)
     aes_key, kex_metrics = _client_key_exchange(sock, algorithm)
@@ -121,23 +126,45 @@ class SecureRelayServerTests(unittest.TestCase):
             finally:
                 sock.close()
 
+    def test_reject_invalid_pdf(self):
+        """Etiket, sıra veya son özet hatasında sunucu aktarımı silmeli."""
+        sender, key, _ = _connect_secure("127.0.0.1", self.server.port, "ada", KeyExchangeAlgorithm.ECDH)
+        self.addCleanup(sender.close)
+        dest, _, _ = _connect_secure("127.0.0.1", self.server.port, "ece", KeyExchangeAlgorithm.ECDH)
+        self.addCleanup(dest.close)
+        for fault in ("tag", "index", "digest"):
+            fields = dict(msg_id=fault, target="ece", filename="test.pdf")
+            start = dict(fields, type=MessageType.FILE_START, total_size=3)
+            sender.sendall(_secure_frame(key, start))
+            chunk = dict(fields, type=MessageType.FILE_CHUNK, chunk_index=int(fault == "index"))
+            h, ct = encrypt_frame_payload(key, chunk, b"pdf")
+            if fault == "tag":
+                tag = base64.b64decode(h["tag"])
+                h["tag"] = base64.b64encode(bytes([tag[0] ^ 1]) + tag[1:]).decode()
+            sender.sendall(encode_frame(h, ct))
+            if fault == "digest":
+                sender.sendall(_secure_frame(key, dict(start, type=MessageType.FILE_END, sha256="0"*64)))
+            error, _ = read_frame(sender)
+            self.assertEqual(error["type"], MessageType.ERROR)
+            self.assertEqual(error["msg_id"], fault)
+            self.assertFalse(list(self.received_dir.glob("*.pdf*")))
+
     def test_secure_text_and_pdf_reencryption_between_different_kex(self) -> None:
         c1, k1, _ = _connect_secure("127.0.0.1", self.server.port, "client1", KeyExchangeAlgorithm.RSA_2048)
         c2, k2, _ = _connect_secure("127.0.0.1", self.server.port, "client2", KeyExchangeAlgorithm.ML_KEM_768)
         self.assertNotEqual(k1, k2)
         try:
             secret_msg = "Bu gizli metin Wiresharkta okunmamali!"
-            iv1, enc1 = aes128_encrypt(k1, secret_msg.encode("utf-8"))
-            wire_frame = encode_frame(
+
+            wire_frame = _secure_frame(k1,
                 {
                     "type": MessageType.TEXT,
                     "mode": "SECURE",
                     "target": "client2",
-                    "iv": base64.b64encode(iv1).decode("ascii"),
                     "sender": "sahte",
                     "msg_id": "sec-txt-1",
                 },
-                enc1,
+                secret_msg.encode("utf-8"),
             )
             self.assertNotIn(secret_msg.encode("utf-8"), wire_frame)
             c1.sendall(wire_frame)
@@ -146,7 +173,7 @@ class SecureRelayServerTests(unittest.TestCase):
             self.assertEqual(rx_h["mode"], "SECURE")
             self.assertEqual(rx_h["sender"], "client1")
             self.assertNotIn(secret_msg.encode("utf-8"), rx_p)
-            decrypted = aes128_decrypt(k2, base64.b64decode(rx_h["iv"]), rx_p).decode("utf-8")
+            decrypted = decrypt_frame_payload(k2, rx_h, rx_p).decode("utf-8")
             self.assertEqual(decrypted, secret_msg)
 
             ack_h, _ = read_frame(c1)
@@ -154,24 +181,23 @@ class SecureRelayServerTests(unittest.TestCase):
             self.assertEqual(ack_h["relayed_to"], ["client2"])
 
             # Şifreli tek-çerçeve PDF gönderimi ve sunucu diskinde açık PDF olarak kaydı
-            iv_pdf, enc_pdf = aes128_encrypt(k1, SAMPLE_PDF)
-            pdf_wire = encode_frame(
+
+            pdf_wire = _secure_frame(k1,
                 {
                     "type": MessageType.PDF,
                     "mode": "SECURE",
                     "target": "client2",
                     "filename": "gizli_rapor.pdf",
-                    "iv": base64.b64encode(iv_pdf).decode("ascii"),
                     "msg_id": "sec-pdf-1",
                 },
-                enc_pdf,
+                SAMPLE_PDF,
             )
             self.assertNotIn(b"%PDF-1.4", pdf_wire)
             c1.sendall(pdf_wire)
 
             rx_pdf_h, rx_pdf_p = read_frame(c2)
             self.assertNotIn(b"%PDF-1.4", rx_pdf_p)
-            plain_pdf = aes128_decrypt(k2, base64.b64decode(rx_pdf_h["iv"]), rx_pdf_p)
+            plain_pdf = decrypt_frame_payload(k2, rx_pdf_h, rx_pdf_p)
             self.assertEqual(plain_pdf, SAMPLE_PDF)
 
             ack_pdf, _ = read_frame(c1)
@@ -195,16 +221,15 @@ class SecureRelayServerTests(unittest.TestCase):
             _ = read_frame(c3)
 
             msg = "Şifreli grup mesajı!"
-            iv, enc = aes128_encrypt(k1, msg.encode("utf-8"))
+
             c1.sendall(
-                encode_frame(
+                _secure_frame(k1,
                     {
                         "type": MessageType.GROUP_TEXT,
                         "group_id": gid,
-                        "iv": base64.b64encode(iv).decode("ascii"),
                         "msg_id": "sgt-1",
                     },
-                    enc,
+                    msg.encode("utf-8"),
                 )
             )
             ack, _ = read_frame(c1)
@@ -214,13 +239,13 @@ class SecureRelayServerTests(unittest.TestCase):
                 h, p = read_frame(sock)
                 self.assertEqual(h["type"], MessageType.GROUP_TEXT)
                 self.assertEqual(h["mode"], "SECURE")
-                plain = aes128_decrypt(key, base64.b64decode(h["iv"]), p).decode("utf-8")
+                plain = decrypt_frame_payload(key, h, p).decode("utf-8")
                 self.assertEqual(plain, msg)
 
             # Parçalı şifreli grup PDF
             sha = hashlib.sha256(SAMPLE_PDF).hexdigest()
             c2.sendall(
-                encode_frame(
+                _secure_frame(k2,
                     {
                         "type": MessageType.GROUP_FILE_START,
                         "group_id": gid,
@@ -232,22 +257,21 @@ class SecureRelayServerTests(unittest.TestCase):
             )
             for idx, off in enumerate(range(0, len(SAMPLE_PDF), 8192)):
                 chunk_plain = SAMPLE_PDF[off : off + 8192]
-                c_iv, c_enc = aes128_encrypt(k2, chunk_plain)
+
                 c2.sendall(
-                    encode_frame(
+                    _secure_frame(k2,
                         {
                             "type": MessageType.GROUP_FILE_CHUNK,
                             "group_id": gid,
                             "msg_id": "sgpdf-1",
                             "filename": "sifreli_grup.pdf",
                             "chunk_index": idx,
-                            "iv": base64.b64encode(c_iv).decode("ascii"),
                         },
-                        c_enc,
+                        chunk_plain,
                     )
                 )
             c2.sendall(
-                encode_frame(
+                _secure_frame(k2,
                     {
                         "type": MessageType.GROUP_FILE_END,
                         "group_id": gid,
@@ -266,13 +290,15 @@ class SecureRelayServerTests(unittest.TestCase):
             for sock, key in ((c1, k1), (c3, k3)):
                 sh, _ = read_frame(sock)
                 self.assertEqual(sh["type"], MessageType.GROUP_FILE_START)
+                self.assertEqual(decrypt_frame_payload(key, sh, b""), b"")
                 assembled = bytearray()
                 while True:
                     h, p = read_frame(sock)
                     if h["type"] == MessageType.GROUP_FILE_CHUNK:
                         self.assertNotIn(b"%PDF-1.4", p)
-                        assembled.extend(aes128_decrypt(key, base64.b64decode(h["iv"]), p))
+                        assembled.extend(decrypt_frame_payload(key, h, p))
                     elif h["type"] == MessageType.GROUP_FILE_END:
+                        self.assertEqual(decrypt_frame_payload(key, h, p), b"")
                         break
                     else:
                         self.fail(f"Beklenmeyen tip: {h['type']}")

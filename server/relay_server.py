@@ -1,4 +1,3 @@
-import base64
 from dataclasses import dataclass, field
 import json
 import logging
@@ -22,8 +21,8 @@ from server.protocol import (
 from server.security import (
     PendingKeyExchange,
     SecurityError,
-    aes128_decrypt,
-    aes128_encrypt,
+    decrypt_frame_payload,
+    encrypt_frame_payload,
     finish_server_key_exchange,
     start_server_key_exchange,
 )
@@ -45,6 +44,12 @@ class ClientSession:
     kex_algorithm: str | None = None
     pending_kex: PendingKeyExchange | None = None
     registered: bool = False
+
+
+def _file_context(header, is_group):
+    """Parçaların aynı kimliğe, dosyaya ve alıcıya ait olmasını sağlar."""
+    return (is_group, header.get("msg_id"), header.get("filename"),
+            header.get("target"), header.get("group_id"))
 
 
 class RelayServer:
@@ -255,10 +260,7 @@ class RelayServer:
             return out_header, plaintext_payload
 
         assert dest.aes_key is not None
-        iv, ciphertext = aes128_encrypt(dest.aes_key, plaintext_payload)
-        out_header["mode"] = "SECURE"
-        out_header["iv"] = base64.b64encode(iv).decode("ascii")
-        return out_header, ciphertext
+        return encrypt_frame_payload(dest.aes_key, out_header, plaintext_payload, from_server=True)
 
     def _relay_to_targets(
         self,
@@ -302,19 +304,13 @@ class RelayServer:
             )
             return None
 
-        iv_b64 = header.get("iv")
-        if not isinstance(iv_b64, str) or not iv_b64:
-            self._send_error(session, "INVALID_IV", "Şifreli pakette 'iv' alanı zorunludur.", msg_id=msg_id)
-            return None
-
         try:
-            iv = base64.b64decode(iv_b64.encode("ascii"))
-            return aes128_decrypt(session.aes_key, iv, payload)
+            return decrypt_frame_payload(session.aes_key, header, payload, from_server=False)
         except SecurityError as exc:
+            if header["type"] in (MessageType.FILE_CHUNK, MessageType.GROUP_FILE_CHUNK,
+                                  MessageType.FILE_END, MessageType.GROUP_FILE_END):
+                self.storage.abort_transfer(self._transfer_key(session, header))
             self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
-            return None
-        except Exception as exc:
-            self._send_error(session, "INVALID_IV", f"IV çözülemedi: {exc}", msg_id=msg_id)
             return None
 
     def _ensure_targets_ready(
@@ -465,6 +461,22 @@ class RelayServer:
         if msg_type == MessageType.GROUP_TEXT:
             self._handle_text(session, header, payload, is_group=True)
             return
+
+        # Başlangıç ve bitiş de boş gövdeli, etiketli veri paketleridir.
+        if self.is_secure and msg_type in (
+            MessageType.FILE_START, MessageType.GROUP_FILE_START,
+            MessageType.FILE_END, MessageType.GROUP_FILE_END,
+        ):
+            body = self._decode_incoming_payload(session, header, payload)
+            if body is None:
+                return
+            if body:
+                self.storage.abort_transfer(self._transfer_key(session, header))
+                self._send_error(session, "INVALID_FILE", "Boş gövde gerekli.", msg_id=msg_id)
+                return
+            if not (isinstance(msg_id, str) and msg_id and type(header.get("total_size")) is int):
+                self._send_error(session, "INVALID_FILE", "Kimlik ve boyut gerekli.", msg_id=msg_id)
+                return
 
         if msg_type == MessageType.FILE_START:
             self._handle_file_start(session, header, is_group=False)
@@ -925,6 +937,7 @@ class RelayServer:
                 target=group_id or header.get("target"),
                 filename=filename,
                 expected_size=expected_size,
+                context=_file_context(header, is_group) if self.is_secure else None,
             )
         except ValueError as exc:
             self._send_error(session, "TRANSFER_EXISTS", str(exc), msg_id=msg_id)
@@ -932,7 +945,7 @@ class RelayServer:
 
         relay_header = dict(header)
         relay_header["sender"] = session.client_id
-        self._relay_to_targets(targets, relay_header, b"", encrypt_payload=False)
+        self._relay_to_targets(targets, relay_header, b"", encrypt_payload=self.is_secure)
 
     def _handle_file_chunk(
         self,
@@ -945,12 +958,14 @@ class RelayServer:
         transfer_id = self._transfer_key(session, header)
         plaintext_chunk = self._decode_incoming_payload(session, header, payload)
         if plaintext_chunk is None:
-            self.storage.abort_transfer(transfer_id)
             return
 
         try:
-            self.storage.write_chunk(transfer_id, plaintext_chunk)
-        except KeyError as exc:
+            self.storage.write_chunk(transfer_id, plaintext_chunk,
+                                     context=_file_context(header, is_group),
+                                     index=header.get("chunk_index"))
+        except (KeyError, ValueError) as exc:
+            self.storage.abort_transfer(transfer_id)
             self._send_error(session, "NO_ACTIVE_TRANSFER", str(exc), msg_id=msg_id)
             return
 
@@ -985,6 +1000,7 @@ class RelayServer:
                 transfer_id=transfer_id,
                 expected_size=expected_size,
                 expected_sha256=expected_sha256,
+                context=_file_context(header, is_group),
             )
         except (KeyError, ValueError) as exc:
             self._send_error(session, "TRANSFER_ERROR", str(exc), msg_id=msg_id)
@@ -997,7 +1013,7 @@ class RelayServer:
 
         relay_header = dict(header)
         relay_header["sender"] = session.client_id
-        relayed_to = self._relay_to_targets(targets, relay_header, b"", encrypt_payload=False)
+        relayed_to = self._relay_to_targets(targets, relay_header, b"", encrypt_payload=self.is_secure)
 
         ack_extra: dict[str, Any] = {"relayed_to": relayed_to, **saved_info}
         if group_id is not None:
