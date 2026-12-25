@@ -7,10 +7,10 @@ from queue import Queue, Empty
 from threading import Thread
 from time import strftime
 from uuid import uuid4
-from PySide6.QtCore import Qt, QTimer, QSize
+from PySide6.QtCore import Qt, QTimer, QSize, QVariantAnimation, QEasingCurve, QRectF
 from PySide6.QtWidgets import (QApplication, QWidget, QStackedWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QLineEdit, QPushButton, QListWidget, QListWidgetItem,
-    QScrollArea, QFileDialog, QMessageBox, QComboBox, QDialog)
+    QScrollArea, QFileDialog, QMessageBox, QGridLayout, QButtonGroup, QComboBox, QGraphicsDropShadowEffect)
 from crypto.key_exchange import (
     SUPPORTED_KEX_ALGORITHMS,
     decrypt_frame_payload,
@@ -19,7 +19,8 @@ from crypto.key_exchange import (
 )
 from pathlib import Path
 from PySide6.QtCore import QObject, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import (QDesktopServices, QPainter, QPainterPath, QColor,
+    QLinearGradient, QFont, QPen, QIntValidator)
 from PySide6.QtWidgets import QProgressBar
 from client.pdf_cards import send_packet, Card, Cards, size_text, SENDING, DOWNLOADING
 from client.direct import RESERVED, addressed_to, is_peer
@@ -80,92 +81,102 @@ def button(value, fn, name=""):
     return w
 
 
-class SignUpDialog(QDialog):
-    """Yalnızca kullanıcı adı ve şifre ile yeni üye kaydı penceresi."""
+class Choices(QWidget):
+    def __init__(self, options):
+        super().__init__()
+        self.setObjectName("choices")
+        self.group = QButtonGroup(self)
+        self.values = []
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(6)
+        for i, (title, value) in enumerate(options):
+            item = QPushButton(title)
+            item.setObjectName(value)
+            item.setCheckable(True)
+            item.setCursor(Qt.PointingHandCursor)
+            self.group.addButton(item, i)
+            self.values.append(value)
+            grid.addWidget(item, i // 2, i % 2)
+            grid.setColumnStretch(i % 2, 1)
+        self.setCurrentIndex(0)
 
-    def __init__(self, parent, host, port, mode, kex_algorithm):
+    def setCurrentIndex(self, index):
+        self.group.button(index).setChecked(True)
+
+    def findData(self, value):
+        return self.values.index(value)
+
+    def currentData(self):
+        return self.values[self.group.checkedId()]
+
+    def currentText(self):
+        return self.group.checkedButton().text()
+
+
+PURPLE = "#512da8"
+
+
+class Panel(QWidget):
+    def __init__(self, parent):
         super().__init__(parent)
-        self.setWindowTitle("Üye Ol")
-        self.setFixedWidth(390)
-        self.setStyleSheet(STYLE)
-        self.mode = mode
-        self.kex_algorithm = kex_algorithm
+        self.resize(480, 640)
+        self.left = False
+        self.message = QLabel(self)
+        self.message.setGeometry(10, 324, 460, 70)
+        self.message.setAlignment(Qt.AlignCenter)
+        self.message.setStyleSheet("color:white;font-size:16px")
+        self.switch = QPushButton(self)
+        self.switch.setGeometry(142, 414, 196, 46)
+        self.switch.setStyleSheet("""
+            QPushButton {border:2px solid white;background:transparent;color:white}
+            QPushButton:hover {background:rgba(255,255,255,35)}
+        """)
+        self.mode(False)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(24, 24, 24, 24)
-        root.setSpacing(10)
-        root.addWidget(label("Yeni Üye Kaydı", "title"))
+    def mode(self, register):
+        self.left = register
+        self.message.setText("Hesabın varsa giriş yaparak devam et." if register
+                             else "Mesajlaşmaya başlamak için hesap oluştur.")
+        self.switch.setText("GİRİŞ YAP" if register else "KAYIT OL")
+        self.update()
 
-        self.host = QLineEdit(host)
-        self.port = QLineEdit(port)
-        self.username = QLineEdit()
-        self.username.setMaxLength(32)
-        self.password = QLineEdit()
-        self.password.setEchoMode(QLineEdit.Password)
-        self.confirm = QLineEdit()
-        self.confirm.setEchoMode(QLineEdit.Password)
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.save()
+        if self.left:
+            p.translate(480, 0)
+            p.scale(-1, 1)
+        path = QPainterPath()
+        path.moveTo(0, 135)
+        path.quadTo(0, 0, 135, 0)
+        path.lineTo(454, 0)
+        path.quadTo(480, 0, 480, 26)
+        path.lineTo(480, 614)
+        path.quadTo(480, 640, 454, 640)
+        path.lineTo(135, 640)
+        path.quadTo(0, 640, 0, 505)
+        path.closeSubpath()
+        grad = QLinearGradient(0, 0, 480, 120)
+        grad.setColorAt(0, QColor("#5c6bc0"))
+        grad.setColorAt(1, QColor(PURPLE))
+        p.fillPath(path, grad)
+        p.restore()
+        p.setPen(QPen(Qt.white, 6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        bubble = QPainterPath()
+        bubble.arcMoveTo(QRectF(180, 125, 120, 112), 245)
+        bubble.arcTo(QRectF(180, 125, 120, 112), 245, 330)
+        bubble.lineTo(184, 242)
+        bubble.closeSubpath()
+        p.drawPath(bubble)
+        p.drawRoundedRect(218, 176, 44, 34, 6, 6)
+        p.drawArc(227, 150, 26, 46, 0, 180*16)
+        p.drawLine(240, 190, 240, 197)
+        p.setFont(QFont("Segoe UI", 27, QFont.Bold))
+        p.drawText(self.rect().adjusted(0, 255, 0, -310), Qt.AlignCenter,
+                   "Hoş geldin!" if self.left else "Merhaba!")
 
-        for title, field in (
-            ("Sunucu adresi", self.host),
-            ("Port", self.port),
-            ("Kullanıcı adı", self.username),
-            ("Şifre", self.password),
-            ("Şifre tekrar", self.confirm),
-        ):
-            root.addWidget(label(title, "muted"))
-            root.addWidget(field)
-
-        self.status = label("", "alert")
-        self.status.hide()
-        root.addWidget(self.status)
-
-        actions = QHBoxLayout()
-        actions.addWidget(button("Vazgeç", self.reject, "soft"))
-        self.submit_btn = button("Kayıt Ol", self.submit)
-        actions.addWidget(self.submit_btn)
-        root.addLayout(actions)
-        self.confirm.returnPressed.connect(self.submit)
-
-    def submit(self):
-        host = self.host.text().strip()
-        try:
-            port = int(self.port.text())
-            if not host or not 0 < port < 65536:
-                raise ValueError
-        except ValueError:
-            self.status.setText("Sunucu adresini ve portu kontrol et.")
-            self.status.show()
-            return
-
-        username = self.username.text().strip()
-        password = self.password.text()
-        if password != self.confirm.text():
-            self.status.setText("Şifreler eşleşmiyor.")
-            self.status.show()
-            return
-
-        self.submit_btn.setEnabled(False)
-        try:
-            result = sign_up_user(
-                host,
-                port,
-                username,
-                password,
-                mode=self.mode,
-                kex_algorithm=self.kex_algorithm,
-            )
-        except SignUpError as exc:
-            self.status.setText(exc.detail)
-            self.status.show()
-            self.submit_btn.setEnabled(True)
-            return
-
-        QMessageBox.information(
-            self,
-            "Üye Ol",
-            f"'{result['username']}' için kayıt tamamlandı.",
-        )
-        self.accept()
 
 def history_stamp(value):
     """Sunucunun UTC zamanını yerel saate çevir. Bugün değilse tarihi de göster."""
@@ -226,53 +237,23 @@ def network(host, port, user, commands, events):
 class Client(QStackedWidget):
     def __init__(self):
         super().__init__()
-        self.resize(1080, 710)
-        self.setMinimumSize(830, 560)
-        self.setWindowTitle("Halka • Mesajlaşma")
+        area = self.screen().availableGeometry()
+        self.setMinimumSize(760, 490)
+        self.resize(min(1080, area.width()-40), min(710, area.height()-64))
+        app_name = "Yaşasın ırkımız Çin’e bedel üçümüz"
+        self.setWindowTitle(f"{app_name} • Mesajlaşma")
         self.setStyleSheet(STYLE)
         self.commands = None
-        page, layout = box()
-        card, form = box(False, "card", 32)
-        card.setFixedWidth(430)
-        layout.addWidget(card, 0, Qt.AlignCenter)
-        form.addWidget(label("◉  Halka", "logo"))
-        form.addWidget(label("Sohbete katıl", "title"))
-        self.user = QLineEdit()
-        self.user.setMaxLength(32)
-        self.host = QLineEdit("127.0.0.1")
-        self.port = QLineEdit("5555")
-        self.kex_algo = QComboBox()
-        self.kex_algo.addItems(SUPPORTED_KEX_ALGORITHMS)
-        for title, field in zip(("Kullanıcı adı","Sunucu adresi","Port"),(self.user,self.host,self.port)):
-            form.addWidget(label(title, "muted"))
-            form.addWidget(field)
-            field.returnPressed.connect(self.start)
-        form.addWidget(label("Bağlantı modu", "muted"))
-        self.mode = QComboBox()
-        self.mode.addItem("Güvenli Mod", "secure")
-        self.mode.addItem("Güvensiz Mod", "insecure")
-        form.addWidget(self.mode)
-        self.kex_label = label("Anahtar dağıtımı", "muted")
-        form.addWidget(self.kex_label)
-        form.addWidget(self.kex_algo)
-        self.warning = label("", "alert")
-        self.warning.setWordWrap(True)
-        self.mode.currentIndexChanged.connect(self.update_mode)
-        form.addWidget(self.warning)
-        self.join = button("Bağlan", self.start)
-        form.addWidget(self.join)
-        self.signup_btn = button("Üye Ol", self.open_signup, "soft")
-        form.addWidget(self.signup_btn)
-        self.addWidget(page)
+        self.addWidget(self.login_page())
 
         page, layout = box(True)
-        side, left = box(False, "side")
-        side.setFixedWidth(280)
+        side, left = box(False, "side", 12)
+        left.setSpacing(6)
+        side.setFixedWidth(246)
         layout.addWidget(side)
-        left.addWidget(label("◉  Halka", "logo"))
+        left.addWidget(label(f"◉  {app_name}", "logo"))
         self.account = label("", "muted")
         left.addWidget(self.account)
-        left.addSpacing(10)
         left.addWidget(label("Kullanıcılar", "title"))
         self.search = QLineEdit()
         self.search.setPlaceholderText("Kişi ara…")
@@ -286,10 +267,11 @@ class Client(QStackedWidget):
         left.addWidget(button("Bağlantıyı kes", lambda: self.stop(), "soft"))
         main, right = box(margin=0)
         layout.addWidget(main, 1)
-        bar, row = box(True, "bar", 20)
+        bar, row = box(True, "bar", 12)
         self.title = label("", "title")
         row.addWidget(self.title, 1)
         self.sec_badge = label("Şifreleme kapalı", "alert")
+        self.sec_badge.setWordWrap(False)
         self.members = button("Üyeler", lambda: self.groups.dialog(self.target), "soft")
         row.addWidget(self.members)
         row.addWidget(self.sec_badge)
@@ -327,17 +309,191 @@ class Client(QStackedWidget):
         secure = self.mode.currentData() == "secure"
         self.kex_label.setVisible(secure)
         self.kex_algo.setVisible(secure)
-        self.warning.setText("" if secure else "Mesajlar şifrelenmez ve sunucuda görülebilir.")
+        self.show_warning("")
 
-    def open_signup(self):
-        dialog = SignUpDialog(
+    def show_warning(self, text):
+        self.warning.setText(text)
+        self.warning.setVisible(bool(text))
+
+    def login_page(self):
+        page, outer = box(margin=12)
+        page.setMinimumSize(984, 664)
+        page.setObjectName("window")
+        page.setStyleSheet("""
+        #window {background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #e2e2e2,stop:1 #c9d6ff)}
+        QWidget {background:transparent}
+        #card {background:white;border-radius:26px}
+        QLabel {color:#24202e;font-size:15px}
+        QLineEdit,QComboBox {background:#eeeef1;color:#222;border:1px solid transparent;
+            border-radius:8px;padding:0 12px;min-height:40px;font-size:15px}
+        QLineEdit:focus,QComboBox:focus {border-color:#512da8}
+        QComboBox:disabled {color:#888}
+        QPushButton {background:#512da8;color:white;border:none;padding:0;border-radius:8px;
+            min-height:40px;font-size:15px;font-weight:bold}
+        QPushButton:hover {background:#6441bb}
+        #choices QPushButton {background:#eeeef1;color:#444}
+        #choices QPushButton:hover {background:#dedbea}
+        #choices QPushButton#secure:checked {background:#157347;color:white}
+        #choices QPushButton#insecure:checked {background:#b42332;color:white}
+        """)
+        card = QWidget()
+        card.setObjectName("card")
+        card.setFixedSize(960, 640)
+        outer.addWidget(card, 0, Qt.AlignCenter)
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(32)
+        shadow.setOffset(0, 9)
+        shadow.setColor(QColor(30, 20, 60, 70))
+        card.setGraphicsEffect(shadow)
+        self.form = QWidget(card)
+        self.form.resize(480, 640)
+        layout = QVBoxLayout(self.form)
+        layout.setContentsMargins(48, 12, 48, 12)
+        layout.setSpacing(7)
+        layout.addStretch()
+        self.login_title = QLabel("Giriş Yap", alignment=Qt.AlignCenter)
+        self.login_title.setStyleSheet("font-size:36px;font-weight:bold;margin-bottom:10px")
+        layout.addWidget(self.login_title)
+        self.user = QLineEdit(placeholderText="Kullanıcı adı")
+        self.user.setMaxLength(32)
+        layout.addWidget(self.user)
+        self.password = self.secret(layout, "Şifre")
+        self.repeat = self.secret(layout, "Şifre tekrar")
+        self.repeat.hide()
+        heading = QLabel("Bağlantı ayarları")
+        heading.setStyleSheet("font-weight:bold;font-size:18px;margin-top:6px")
+        layout.addWidget(heading)
+        row = QHBoxLayout()
+        layout.addLayout(row)
+        self.host = QLineEdit("127.0.0.1")
+        self.port = QLineEdit("5555")
+        self.port.setValidator(QIntValidator(1, 65535, self))
+        for name, edit, size in [("Sunucu IP adresi", self.host, 2), ("Port", self.port, 1)]:
+            column = QVBoxLayout()
+            column.setSpacing(4)
+            column.addWidget(QLabel(name))
+            column.addWidget(edit)
+            row.addLayout(column, size)
+        self.mode = Choices([("Güvenli", "secure"), ("Güvensiz", "insecure")])
+        layout.addWidget(self.mode)
+        self.kex_label = label("Anahtar dağıtımı", "muted")
+        layout.addWidget(self.kex_label)
+        self.kex_algo = QComboBox()
+        self.kex_algo.addItems(list(SUPPORTED_KEX_ALGORITHMS))
+        layout.addWidget(self.kex_algo)
+        self.mode.group.idToggled.connect(lambda _, checked: checked and self.update_mode())
+        self.join = button("GİRİŞ YAP", self.submit_form)
+        self.join.setFixedSize(210, 46)
+        layout.addWidget(self.join, 0, Qt.AlignCenter)
+        self.warning = label("", "alert")
+        self.warning.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.warning)
+        layout.addStretch()
+        self.register = False
+        self.panel = Panel(card)
+        self.panel.move(480, 0)
+        self.animation = QVariantAnimation(self)
+        self.animation.setDuration(500)
+        self.animation.setEasingCurve(QEasingCurve.InOutCubic)
+        self.animation.valueChanged.connect(self.slide)
+        self.animation.finished.connect(self.finish)
+        self.panel.switch.clicked.connect(self.toggle)
+        for edit in (self.user, self.password, self.repeat, self.host, self.port):
+            edit.returnPressed.connect(self.submit_form)
+        for item in page.findChildren(QPushButton):
+            item.setCursor(Qt.PointingHandCursor)
+        login = QScrollArea()
+        login.setWidgetResizable(True)
+        login.setWidget(page)
+        return login
+
+    def secret(self, layout, hint):
+        edit = QLineEdit(placeholderText=hint)
+        edit.setEchoMode(QLineEdit.Password)
+        button = QPushButton("Göster", edit)
+        button.setGeometry(306, 1, 74, 40)
+        button.setStyleSheet("background:transparent;color:#512da8;font-size:13px")
+        edit.setTextMargins(0, 0, 73, 0)
+
+        def reveal():
+            hidden = edit.echoMode() == QLineEdit.Password
+            edit.setEchoMode(QLineEdit.Normal if hidden else QLineEdit.Password)
+            button.setText("Gizle" if hidden else "Göster")
+
+        button.clicked.connect(reveal)
+        layout.addWidget(edit)
+        return edit
+
+    def toggle(self):
+        self.panel.switch.setEnabled(False)
+        self.form.setEnabled(False)
+        self.animation.setStartValue(self.panel.x())
+        self.animation.setEndValue(480 if self.register else 0)
+        self.animation.start()
+
+    def slide(self, x):
+        self.panel.move(x, 0)
+        self.form.move(480 - x, 0)
+        register = x < 240
+        if register == self.register:
+            return
+        self.register = register
+        self.panel.mode(register)
+        self.login_title.setText("Kayıt Ol" if register else "Giriş Yap")
+        self.join.setText("KAYIT OL" if register else "GİRİŞ YAP")
+        self.repeat.setVisible(register)
+        for edit in (self.password, self.repeat):
+            edit.clear()
+            edit.setEchoMode(QLineEdit.Password)
+            edit.findChild(QPushButton).setText("Göster")
+        self.update_mode()
+
+    def finish(self):
+        self.form.setEnabled(True)
+        self.panel.switch.setEnabled(True)
+        self.user.setFocus()
+
+    def submit_form(self):
+        if not self.register:
+            self.start()
+            return
+        host = self.host.text().strip()
+        try:
+            port = int(self.port.text())
+            if not host or not 0 < port < 65536:
+                raise ValueError
+        except ValueError:
+            self.show_warning("Sunucu adresini ve portu kontrol et.")
+            return
+
+        username = self.user.text().strip()
+        password = self.password.text()
+        if password != self.repeat.text():
+            self.show_warning("Şifreler eşleşmiyor.")
+            return
+
+        self.join.setEnabled(False)
+        try:
+            result = sign_up_user(
+                host,
+                port,
+                username,
+                password,
+                mode=self.mode.currentData(),
+                kex_algorithm=self.kex_algo.currentText(),
+            )
+        except SignUpError as exc:
+            self.show_warning(exc.detail)
+            self.join.setEnabled(True)
+            return
+
+        QMessageBox.information(
             self,
-            self.host.text().strip() or "127.0.0.1",
-            self.port.text().strip() or "5555",
-            self.mode.currentData() or "insecure",
-            self.kex_algo.currentText(),
+            "Üye Ol",
+            f"'{result['username']}' için kayıt tamamlandı.",
         )
-        dialog.exec()
+        self.join.setEnabled(True)
+        self.toggle()
 
     def start(self):
         if self.commands is not None:
@@ -349,15 +505,17 @@ class Client(QStackedWidget):
             if not host or not 0 < port < 65536:
                 raise ValueError
         except ValueError:
-            self.warning.setText("Sunucu adresini ve portu kontrol et.")
+            self.show_warning("Sunucu adresini ve portu kontrol et.")
             return
         if not self.me or self.me in ("auto","other"):
-            self.warning.setText("Bir ad gir. auto ve other sunucuya ayrılmıştır.")
+            self.show_warning("Bir ad gir. auto ve other sunucuya ayrılmıştır.")
             return
+        self.password.clear()
+        self.panel.switch.setEnabled(False)
         self.join.setEnabled(False)
         self.mode.setEnabled(False)
         self.kex_algo.setEnabled(False)
-        self.warning.setText("Bağlanıyor…")
+        self.show_warning("Bağlanıyor…")
         self.history, self.unread, self.drafts = defaultdict(list), defaultdict(int), {}
         self.pending, self.early = {}, {}
         # Sunucu veritabanındaki mesaj numaraları: geçmiş ile canlı mesaj çakışmasın.
@@ -398,12 +556,13 @@ class Client(QStackedWidget):
         self.aes_key = None
         self._pending_kex_id = self._pending_kex_key = None
         self.setCurrentIndex(0)
+        self.panel.switch.setEnabled(True)
         self.join.setEnabled(True)
         self.mode.setEnabled(True)
         self.kex_algo.setEnabled(True)
         self.update_mode()
         if reason:
-            self.warning.setText(reason)
+            self.show_warning(reason)
         self.input.clear()
         self.search.blockSignals(True)
         self.search.clear()
@@ -450,7 +609,7 @@ class Client(QStackedWidget):
             self.info.setText(status if self.target else "Bir kişi veya grup seç.")
         # Metin çevrim dışı alıcıya da gönderilir (sunucu saklar). PDF için alıcı bağlı olmalı.
         active = bool(self.target)
-        self.pdf.setEnabled(online and not group)
+        self.pdf.setEnabled(online)
         self.input.setEnabled(active)
         self.submit.setEnabled(active)
         self.input.setPlaceholderText("Mesaj yaz…" if online else
@@ -486,7 +645,7 @@ class Client(QStackedWidget):
             mine = sender == self.me
             align = Qt.AlignRight if mine else Qt.AlignLeft
             if isinstance(body, Card):
-                col.addWidget(self.pdf_card(body, stamp), 0, align)
+                col.addWidget(self.pdf_card(body, f"{sender} · {stamp}" if isinstance(self.target, GroupKey) else stamp), 0, align)
                 continue
             bubble = label(body, "mine" if mine else "theirs")
             bubble.setWordWrap(False)
@@ -498,7 +657,10 @@ class Client(QStackedWidget):
             bubble.setTextInteractionFlags(Qt.TextSelectableByMouse)
             col.addWidget(bubble,0,align)
             prefix = f"{sender}  ·  " if isinstance(self.target, GroupKey) else ""
-            col.addWidget(label(prefix + stamp + status,"muted"),0,align)
+            details = label(prefix + stamp + status, "muted")
+            details.setWordWrap(False)
+            details.setAlignment(align | Qt.AlignVCenter)
+            col.addWidget(details, 0, align)
         self.scroll.setWidget(area)
         QTimer.singleShot(0,self.bottom)
 
@@ -520,7 +682,9 @@ class Client(QStackedWidget):
         prompt = QMessageBox(self)
         prompt.setTextFormat(Qt.PlainText)
         prompt.setWindowTitle("PDF gönder")
-        prompt.setText(f"{source.name}\n{size_text(size)}\n\n{peer} kişisine gönderilsin mi?")
+        recipient = (self.groups.data[peer]["group_name"] + " grubundaki çevrim içi üyelere"
+                     if isinstance(peer, GroupKey) else f"{peer} kişisine")
+        prompt.setText(f"{source.name}\n{size_text(size)}\n\n{recipient} gönderilsin mi?")
         send = prompt.addButton("Gönder", QMessageBox.AcceptRole)
         prompt.addButton("Vazgeç", QMessageBox.RejectRole)
         prompt.exec()
@@ -599,7 +763,11 @@ class Client(QStackedWidget):
         entry = [sender, body, stamp or strftime("%H:%M"), ""]
         self.history[peer].append(entry)
         if isinstance(peer, GroupKey):
-            self.groups.save(peer, entry)
+            if isinstance(body, Card):
+                if sender != self.me:
+                    self.groups.save(peer, [sender, f"PDF · {body.name} (önceki oturum)", entry[2], ""])
+            else:
+                self.groups.save(peer, entry)
         if peer == self.target:
             self.render()
         elif sender != self.me:
@@ -800,7 +968,9 @@ class Client(QStackedWidget):
                 continue
             if self.groups.handle(h):
                 continue
-            if h["type"] in (M.TEXT, M.GROUP_TEXT):
+            if h["type"] in (M.GROUP_FILE_START, M.GROUP_FILE_CHUNK, M.GROUP_FILE_END):
+                self.files.group_packet(h, payload)
+            elif h["type"] in (M.TEXT, M.GROUP_TEXT):
                 self.receive_text(h, payload)
             elif h["type"] == M.KEY_EXCHANGE_CHALLENGE:
                 if h.get("msg_id") != self._pending_kex_id or not self.connection:
@@ -836,7 +1006,7 @@ class Client(QStackedWidget):
                     if self.server_mode != self.mode.currentData():
                         return self.stop("Seçilen mod sunucu moduyla uyuşmuyor. Bağlantı kesildi.")
                     if self.server_mode == "secure":
-                        self.warning.setText(f"Anahtar dağıtımı yapılıyor ({self.selected_kex})…")
+                        self.show_warning(f"Anahtar dağıtımı yapılıyor ({self.selected_kex})…")
                         self._pending_kex_id = self.connection.send(M.KEY_EXCHANGE_INIT, algorithm=self.selected_kex)
                     else:
                         self._set_security_badge("Şifreleme kapalı", secure=False)
