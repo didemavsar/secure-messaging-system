@@ -1,3 +1,4 @@
+from getpass import getpass
 import threading
 from queue import Empty, Queue
 
@@ -129,7 +130,10 @@ def run_session(connection, events, username, kex_algorithm=KeyExchangeAlgorithm
 
 
 def session_loop(connection, events, username, state):
-    state.request(connection, MessageType.REGISTER, client_id=username)
+    if connection.secure:
+        state.request(connection, MessageType.LOGIN, username=username, password=getpass("Şifre: "))
+    else:
+        state.request(connection, MessageType.REGISTER, client_id=username)
     threading.Thread(target=read_keyboard, args=(events,), daemon=True).start()
     while True:
         state.files.expire()
@@ -148,12 +152,8 @@ def session_loop(connection, events, username, state):
                 return
             if state.username:
                 handle_line(data, state, connection)
-            elif state.pending:
-                print("Kullanıcı adı onayı bekleniyor.")
-            elif data.strip() in ("", "auto", "other"):
-                print("Geçerli bir kullanıcı adı gir:")
             else:
-                state.request(connection, MessageType.REGISTER, client_id=data.strip())
+                print("Giriş onayı bekleniyor.")
             continue
 
         registered = bool(state.username)
@@ -167,7 +167,7 @@ def session_loop(connection, events, username, state):
                 print(f"[GÜVENLİ MOD] {state.kex_algorithm} ile anahtar dağıtımı başlatılıyor...")
             state.request(connection, MessageType.LIST_CLIENTS)
         elif not state.username and not state.pending:
-            print("Yeni kullanıcı adı:")
+            return
 
 
 def main():
@@ -180,7 +180,8 @@ def main():
         while username in ("", "auto", "other"):
             username = input("Geçerli bir kullanıcı adı gir: ").strip()
         kex_algorithm = read_kex_algorithm()
-        connection = Connection(host, port, events)
+        demo = input("Güvensiz demo için DEMO yazın [güvenli]: ").strip() == "DEMO"
+        connection = Connection(host, port, events, secure=not demo)
         try:
             print("[BAŞARILI] Sunucuya bağlanıldı.")
             run_session(connection, events, username, kex_algorithm=kex_algorithm)

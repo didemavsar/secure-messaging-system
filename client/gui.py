@@ -188,13 +188,13 @@ def history_stamp(value):
         return moment.strftime("%H:%M")
     return moment.strftime("%d.%m %H:%M")
 
-def network(host, port, user, commands, events):
+def network(host, port, user, commands, events, password):
     """Bağlantı ve yazma işlemlerini Qt iş parçacığından ayır."""
     history = GroupHistory()
     conn = None
     try:
         try:
-            conn = Connection(host, port, events)
+            conn = Connection(host, port, events, secure=password is not None)
         except TimeoutError:
             events.put(("disconnect", f"{host}:{port} yanıt vermedi. Sunucu IP’sini, ağı ve güvenlik duvarını kontrol edin."))
             return
@@ -202,7 +202,11 @@ def network(host, port, user, commands, events):
             events.put(("disconnect", f"{host}:{port} bağlantıyı reddetti. Sunucunun bu adreste çalıştığını kontrol edin."))
             return
         events.put(("connected", conn))
-        conn.send(M.REGISTER, client_id=user)
+        if password is None:
+            conn.send(M.REGISTER, client_id=user)
+        else:
+            conn.send(M.LOGIN, username=user, password=password)
+            del password
         while True:
             job = commands.get()
             if job is None:
@@ -307,6 +311,14 @@ class Client(QStackedWidget):
 
     def update_mode(self):
         secure = self.mode.currentData() == "secure"
+        self.mode.setEnabled(not self.register and self.commands is None)
+        self.panel.switch.setEnabled(secure and self.commands is None and self.form.isEnabled())
+        self.password.setVisible(secure)
+        self.repeat.setVisible(secure and self.register)
+        if not secure:
+            self.password.clear()
+            self.repeat.clear()
+        self.join.setText(("KAYIT OL" if self.register else "GİRİŞ YAP") if secure else "DEMOYA KATIL")
         self.kex_label.setVisible(secure)
         self.kex_algo.setVisible(secure)
         self.show_warning("")
@@ -374,7 +386,7 @@ class Client(QStackedWidget):
             column.addWidget(QLabel(name))
             column.addWidget(edit)
             row.addLayout(column, size)
-        self.mode = Choices([("Güvenli", "secure"), ("Güvensiz", "insecure")])
+        self.mode = Choices([("Güvenli", "secure"), ("Güvensiz demo", "insecure")])
         layout.addWidget(self.mode)
         self.kex_label = label("Anahtar dağıtımı", "muted")
         layout.addWidget(self.kex_label)
@@ -450,11 +462,11 @@ class Client(QStackedWidget):
 
     def finish(self):
         self.form.setEnabled(True)
-        self.panel.switch.setEnabled(True)
+        self.update_mode()
         self.user.setFocus()
 
     def submit_form(self):
-        if not self.register:
+        if not self.register or self.mode.currentData() == "insecure":
             self.start()
             return
         host = self.host.text().strip()
@@ -479,6 +491,7 @@ class Client(QStackedWidget):
                 port,
                 username,
                 password,
+                confirm=self.repeat.text(),
                 mode=self.mode.currentData(),
                 kex_algorithm=self.kex_algo.currentText(),
             )
@@ -510,7 +523,14 @@ class Client(QStackedWidget):
         if not self.me or self.me in ("auto","other"):
             self.show_warning("Bir ad gir. auto ve other sunucuya ayrılmıştır.")
             return
+        password = self.password.text() if self.mode.currentData() == "secure" else None
+        if password is not None and not password.strip():
+            self.show_warning("Şifre gerekli.")
+            return
         self.password.clear()
+        self.password.setEchoMode(QLineEdit.Password)
+        self.password.findChild(QPushButton).setText("Göster")
+        self.form.setEnabled(False)
         self.panel.switch.setEnabled(False)
         self.join.setEnabled(False)
         self.mode.setEnabled(False)
@@ -524,12 +544,12 @@ class Client(QStackedWidget):
         self.server_mode, self.aes_key = "insecure", None
         self.selected_kex = self.kex_algo.currentText()
         self._pending_kex_id = self._pending_kex_key = None
-        self.groups.reset(host, port, self.me)
         self.error.hide()
+        self.groups.reset(host, port, self.me)
         self.files = Cards(self)
         self.connection = None
         self.events, self.commands = Queue(), Queue()
-        Thread(target=network, args=(host,port,self.me,self.commands,self.events), daemon=True).start()
+        Thread(target=network, args=(host,port,self.me,self.commands,self.events,password), daemon=True).start()
         self.poll.start()
         self.deadline.start()
 
@@ -553,9 +573,11 @@ class Client(QStackedWidget):
             self.files.close()
             self.commands.put(None)
         self.commands = None
+        self.connection = None
         self.aes_key = None
         self._pending_kex_id = self._pending_kex_key = None
         self.setCurrentIndex(0)
+        self.form.setEnabled(True)
         self.panel.switch.setEnabled(True)
         self.join.setEnabled(True)
         self.mode.setEnabled(True)
@@ -999,9 +1021,12 @@ class Client(QStackedWidget):
                 self.groups.request(M.LIST_GROUPS)
                 self.request_history()
                 self.update_view()
-            elif h["type"] == M.ACK and action in (M.REGISTER,M.LIST_CLIENTS):
+            elif h["type"] == M.ACK and action in (M.LOGIN,M.REGISTER,M.LIST_CLIENTS):
                 self.online = set(h["connected_clients"]) - {self.me} - RESERVED
-                if action == M.REGISTER:
+                if action in (M.LOGIN, M.REGISTER):
+                    self.me = h["client_id"]
+                    self.online.discard(self.me)
+                    self.groups.reset(self.host.text().strip(), int(self.port.text()), self.me)
                     self.server_mode = h.get("mode")
                     if self.server_mode != self.mode.currentData():
                         return self.stop("Seçilen mod sunucu moduyla uyuşmuyor. Bağlantı kesildi.")

@@ -33,6 +33,7 @@ class MessageHandler:
         """Yanıt geldiğinde kimliği, işlemi ve hedefi karşılaştırmak için sakla."""
         self._connection = connection
         msg_id = connection.send(action, payload, **fields)
+        fields.pop("password", None)
         self.pending[msg_id] = (action, fields)
         return msg_id
 
@@ -116,10 +117,10 @@ class MessageHandler:
             return "[HATA] Sunucu onayı istekle eşleşmedi."
 
         action, fields = self.pending.pop(msg_id)
-        if action == MessageType.REGISTER:
-            if header.get("client_id") != fields["client_id"]:
+        if action in (MessageType.REGISTER, MessageType.LOGIN):
+            if header.get("client_id", "").casefold() != fields.get("username", fields.get("client_id", "")).casefold():
                 return "[HATA] Kullanıcı adı doğrulanamadı."
-            self.username = fields["client_id"]
+            self.username = header["client_id"]
             self.server_mode = header.get("mode", "insecure")
             return "[BAŞARILI] Kullanıcı adı kabul edildi."
 

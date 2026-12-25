@@ -4,6 +4,7 @@ import socket
 import tempfile
 import time
 import unittest
+from tests.auth_helpers import setup_tls, logged_in
 
 from crypto.key_exchange import (
     decrypt_frame_payload,
@@ -303,9 +304,10 @@ class InsecureServerHistoryTests(unittest.TestCase):
 
 class SecureServerHistoryTests(unittest.TestCase):
     def setUp(self) -> None:
+        setup_tls(self)
         self._tmp = tempfile.TemporaryDirectory()
         self.server = RelayServer(
-            ServerConfig(host="127.0.0.1", port=0, mode="secure", received_dir=Path(self._tmp.name))
+            ServerConfig(host="127.0.0.1", port=0, mode="secure", users_file=Path(self._tmp.name) / "users.json", received_dir=Path(self._tmp.name))
         )
         self.server.start()
         self.port = self.server.port
@@ -324,8 +326,8 @@ class SecureServerHistoryTests(unittest.TestCase):
         return key
 
     def test_history_requires_key_exchange_and_is_encrypted(self) -> None:
-        ada = _register(self.port, "Ada")
-        ece = _register(self.port, "Ece")
+        ada = logged_in(self.port, "Ada")
+        ece = logged_in(self.port, "Ece")
         ece.close()
         try:
             ada_key = self._kex(ada)
@@ -340,7 +342,7 @@ class SecureServerHistoryTests(unittest.TestCase):
             ack, _ = read_frame(ada)
             self.assertEqual(ack["stored_for"], ["Ece"])
 
-            ece = _register(self.port, "Ece")
+            ece = logged_in(self.port, "Ece")
             try:
                 ece.sendall(encode_frame({"type": MessageType.HISTORY, "msg_id": "early"}))
                 err, _ = read_frame(ece)

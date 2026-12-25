@@ -1,11 +1,14 @@
 from datetime import datetime, timezone
 import json
 import socket
+import ssl
 import threading
 from typing import Any
 
 
 class MessageType:
+    LOGIN = "LOGIN"
+    LOGOUT = "LOGOUT"
     SIGN_UP = "SIGN_UP"
     REGISTER = "REGISTER"
     LIST_CLIENTS = "LIST_CLIENTS"
@@ -81,6 +84,17 @@ def recv_exact(sock: socket.socket, num_bytes: int) -> bytes:
 def recv_line(sock: socket.socket, max_bytes: int = 65536) -> bytes:
     buffer = bytearray()
     while True:
+        if isinstance(sock, ssl.SSLSocket):
+            # TLS soketlerinde MSG_PEEK desteklenmez.
+            byte = sock.recv(1)
+            if not byte:
+                raise EOFError
+            if byte == b"\n":
+                return bytes(buffer)
+            if len(buffer) >= max_bytes:
+                raise ProtocolError("Başlık çok uzun.")
+            buffer.extend(byte)
+            continue
         peeked = sock.recv(4096, socket.MSG_PEEK)
         if not peeked:
             if not buffer:

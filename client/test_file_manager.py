@@ -24,12 +24,12 @@ class PdfTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.server = InsecureRelayServer(ServerConfig(
-            host="127.0.0.1", port=0, received_dir=self.root / "server"))
+            mode="insecure", host="127.0.0.1", port=0, received_dir=self.root / "server"))
         self.server.start()
         self.addCleanup(self.server.stop)
         self.clients = {}
         for name in ("Ada", "Ece"):
-            conn = Connection("127.0.0.1", self.server.port, Queue())
+            conn = Connection("127.0.0.1", self.server.port, Queue(), secure=False)
             state = MessageHandler()
             state.files.folder = self.root / name
             self.addCleanup(conn.close)

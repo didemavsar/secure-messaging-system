@@ -10,7 +10,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from server.security import aes128_encrypt
+from server.security import aes128_encrypt, aes128_decrypt, SecurityError
 
 
 RESERVED_USERNAMES = frozenset({"auto", "other"})
@@ -75,6 +75,8 @@ class UserRegistry:
         if key_path.is_file():
             return bytes.fromhex(key_path.read_text(encoding="ascii").strip())
 
+        if self.storage_path.is_file() and self.storage_path.read_text(encoding="utf-8").strip() not in ("", "{}"):
+            raise ValueError("Kullanıcı anahtarı eksik. Özgün .users.key veya SMS_USERS_DB_KEY gerekli.")
         key = os.urandom(16)
         key_path.parent.mkdir(parents=True, exist_ok=True)
         key_path.write_text(key.hex(), encoding="ascii")
@@ -87,14 +89,11 @@ class UserRegistry:
             return
         try:
             raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        if isinstance(raw, dict):
-            self._users = {
-                str(k): dict(v)
-                for k, v in raw.items()
-                if isinstance(v, dict)
-            }
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError("Kullanıcı deposu okunamadı.") from exc
+        if not isinstance(raw, dict) or not all(isinstance(v, dict) for v in raw.values()):
+            raise ValueError("Geçersiz kullanıcı deposu.")
+        self._users = raw
 
     def _save(self) -> None:
         if self.storage_path is None:
@@ -171,6 +170,28 @@ class UserRegistry:
                 "peppered": bool(self._pepper),
                 "created_at": created_at,
             }
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                del self._users[key]
+                raise
 
         return {"username": clean_user, "created_at": created_at}
+
+    def authenticate(self, username, password):
+        """Başarıda kayıttaki özgün kullanıcı adını döndür."""
+        if not isinstance(username, str) or not isinstance(password, str) or not password.strip():
+            return None
+        with self._lock:
+            record = self._users.get(username.strip().casefold())
+        try:
+            salt = bytes.fromhex(record["salt"]) if record else bytes(16)
+            digest = _hash_password(password, salt, self._pepper if record and record["peppered"] else b"")
+            if record and record["iterations"] == PBKDF2_ITERATIONS:
+                expected = aes128_decrypt(self._db_key, base64.b64decode(record["iv"]),
+                                          base64.b64decode(record["sealed_hash"]))
+                if hmac.compare_digest(expected, digest):
+                    return record["username"]
+        except (SecurityError, KeyError, ValueError, TypeError):
+            return None
+        return None

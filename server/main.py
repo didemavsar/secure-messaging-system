@@ -34,8 +34,8 @@ def main(argv: list[str] | None = None) -> int:
         host=args.host,
         port=args.port,
         mode=args.mode,
-        received_dir=args.received_dir,
-        db_path=args.db,
+        received_dir=args.received_dir if args.mode == "secure" else args.received_dir / "demo",
+        db_path=args.db if args.mode == "secure" else None,
         history_limit=args.history_limit,
     )
     server = RelayServer(config)

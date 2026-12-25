@@ -6,6 +6,7 @@ import secrets
 import socket
 import tempfile
 import unittest
+from tests.auth_helpers import setup_tls, logged_in
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_padding
@@ -77,24 +78,21 @@ def _client_key_exchange(sock: socket.socket, algorithm: str) -> tuple[bytes, di
 
 
 def _connect_secure(host: str, port: int, client_id: str, algorithm: str) -> tuple[socket.socket, bytes, dict]:
-    sock = socket.create_connection((host, port), timeout=10.0)
-    sock.sendall(encode_frame({"type": MessageType.REGISTER, "client_id": client_id}))
-    ack_h, _ = read_frame(sock)
-    assert ack_h["type"] == MessageType.ACK
-    assert ack_h["mode"] == "secure"
+    sock = logged_in(port, client_id)
     aes_key, kex_metrics = _client_key_exchange(sock, algorithm)
     return sock, aes_key, kex_metrics
 
 
 class SecureRelayServerTests(unittest.TestCase):
     def setUp(self) -> None:
+        setup_tls(self)
         self._tmp_dir = tempfile.TemporaryDirectory()
         self.received_dir = Path(self._tmp_dir.name)
         config = ServerConfig(
             host="127.0.0.1",
             port=0,
             mode="secure",
-            received_dir=self.received_dir,
+            received_dir=self.received_dir, users_file=self.received_dir / "users.json",
         )
         self.server = RelayServer(config)
         self.server.start()
@@ -113,7 +111,7 @@ class SecureRelayServerTests(unittest.TestCase):
             ],
             1,
         ):
-            sock, aes_key, metrics = _connect_secure("127.0.0.1", self.server.port, f"u{idx}", algo)
+            sock, aes_key, metrics = _connect_secure("127.0.0.1", self.server.port, f"user{idx}", algo)
             try:
                 self.assertEqual(len(aes_key), 16)
                 self.assertEqual(metrics["algorithm"], algo)
@@ -136,6 +134,7 @@ class SecureRelayServerTests(unittest.TestCase):
                     "mode": "SECURE",
                     "target": "client2",
                     "iv": base64.b64encode(iv1).decode("ascii"),
+                    "sender": "sahte",
                     "msg_id": "sec-txt-1",
                 },
                 enc1,
@@ -284,10 +283,8 @@ class SecureRelayServerTests(unittest.TestCase):
             c3.close()
 
     def test_rejects_text_before_key_exchange(self) -> None:
-        sock = socket.create_connection(("127.0.0.1", self.server.port), timeout=5.0)
+        sock = logged_in(self.server.port, "ham")
         try:
-            sock.sendall(encode_frame({"type": MessageType.REGISTER, "client_id": "ham"}))
-            _ = read_frame(sock)
             sock.sendall(encode_frame({"type": MessageType.TEXT, "target": "yok"}, b"acik"))
             err_h, _ = read_frame(sock)
             self.assertEqual(err_h["type"], MessageType.ERROR)

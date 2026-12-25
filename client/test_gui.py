@@ -2,6 +2,7 @@ import os
 import tempfile
 import time
 import unittest
+from tests.auth_helpers import setup_tls
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +24,36 @@ class GuiTest(unittest.TestCase):
             self.app.processEvents()
             time.sleep(.01)
             self.assertLess(time.monotonic(), limit, [w.warning.text() for w in self.windows])
+
+    def test_register_login_logout(self):
+        self.setup_clients("secure", ())
+        window = Client()
+        self.windows.append(window)
+        self.addCleanup(window.close)
+        window.port.setText(str(self.server.port))
+        window.panel.switch.click()
+        self.wait_for(lambda: window.register and window.form.isEnabled())
+        window.user.setText("Ada")
+        window.password.setText("test123")
+        window.repeat.setText("wrong")
+        window.join.click()
+        self.assertEqual(window.warning.text(), "Şifreler eşleşmiyor.")
+        window.repeat.setText("test123")
+        with patch.object(QMessageBox, "information"):
+            window.join.click()
+        self.wait_for(lambda: not window.register and window.form.isEnabled())
+        self.assertEqual(self.server.connected_client_ids(), [])
+        window.password.setText("wrong")
+        window.join.click()
+        self.wait_for(lambda: window.warning.text() == "Kullanıcı adı veya şifre hatalı")
+        self.assertEqual(window.currentIndex(), 0)
+        window.password.setText("test123")
+        window.join.click()
+        self.wait_for(lambda: window.currentIndex() == 1)
+        window.stop()
+        self.wait_for(lambda: not self.server.connected_client_ids())
+        self.assertEqual(window.currentIndex(), 0)
+        self.assertIsNone(window.aes_key)
 
     def test_private_delivery(self):
         self.check_delivery("insecure")
@@ -89,6 +120,10 @@ class GuiTest(unittest.TestCase):
         # Gönderen de bağlantıyı kesip aynı pencereden girince sohbeti görür.
         a.stop()
         self.wait_for(lambda: "Ada" not in self.server.connected_client_ids())
+        self.assertEqual(a.currentIndex(), 0)
+        self.assertFalse(a.password.text())
+        if mode == "secure":
+            a.password.setText("test123")
         a.join.click()
         self.wait_for(lambda: a.target == "Ece" and "çevrim dışı 11" in
                       [x.text() for x in a.scroll.widget().findChildren(QLabel)])
@@ -196,8 +231,12 @@ class GuiTest(unittest.TestCase):
         location = patch("client.group_chat.QStandardPaths.writableLocation", return_value=str(root))
         location.start()
         self.addCleanup(location.stop)
+        setup_tls(self)
         server = self.server = RelayServer(ServerConfig(mode=mode,
             host="127.0.0.1", port=0, received_dir=root / "server"))
+        if mode == "secure":
+            for name in names:
+                server.users.register_user(name, "test123")
         server.start()
         self.addCleanup(server.stop)
         self.windows = []
@@ -210,6 +249,7 @@ class GuiTest(unittest.TestCase):
         self.windows.append(window)
         self.addCleanup(window.close)
         window.user.setText(name)
+        window.password.setText("test123")
         window.mode.setCurrentIndex(window.mode.findData(mode))
         self.assertEqual(window.kex_algo.isHidden(), mode == "insecure")
         window.port.setText(str(self.server.port))

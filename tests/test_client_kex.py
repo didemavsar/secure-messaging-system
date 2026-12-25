@@ -4,6 +4,7 @@ from queue import Queue
 import tempfile
 import time
 import unittest
+from tests.auth_helpers import setup_tls
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
@@ -73,6 +74,7 @@ class KeyExchangeUnitTests(unittest.TestCase):
 
 class ClientSecureIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
+        setup_tls(self)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -84,6 +86,8 @@ class ClientSecureIntegrationTests(unittest.TestCase):
                 received_dir=self.root / "server",
             )
         )
+        for name in ("Ada", "Ece"):
+            self.server.users.register_user(name, "test123")
         self.server.start()
         self.addCleanup(self.server.stop)
 
@@ -114,7 +118,7 @@ class ClientSecureIntegrationTests(unittest.TestCase):
             self.addCleanup(state.files.close)
             clients[name] = (state, conn)
 
-            state.request(conn, M.REGISTER, client_id=name)
+            state.request(conn, M.LOGIN, username=name, password="test123")
             self._drain_until(conn, state, lambda: state.username == name)
             self.assertEqual(state.server_mode, "secure")
 
@@ -177,6 +181,7 @@ class ClientSecureIntegrationTests(unittest.TestCase):
             windows.append(win)
             self.addCleanup(win.close)
             win.user.setText(name)
+            win.password.setText("test123")
             win.port.setText(str(self.server.port))
             win.kex_algo.setCurrentText(algo)
             win.join.click()

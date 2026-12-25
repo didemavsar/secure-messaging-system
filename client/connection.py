@@ -1,3 +1,4 @@
+from server import tls
 import socket
 import threading
 import uuid
@@ -9,9 +10,10 @@ from .direct import is_peer
 class Connection:
     """TCP verilerini tek dinleyiciyle okuyup arayüzün olay kuyruğuna iletir."""
 
-    def __init__(self, host, port, events):
+    def __init__(self, host, port, events, *, secure=True):
         self.events = events
-        self.sock = socket.create_connection((host, port), timeout=8)
+        self.secure = secure
+        self.sock = tls.connect(host, port) if secure else socket.create_connection((host, port), timeout=8)
         self.sock.settimeout(None)
         self.send_lock = threading.Lock()
         self.closed = threading.Event()
@@ -24,6 +26,8 @@ class Connection:
         if action in (M.TEXT, M.PDF, M.FILE_START, M.FILE_CHUNK, M.FILE_END):
             if not is_peer(fields.get("target")):
                 raise ValueError("Tek bir alıcı seçin.")
+        if not self.secure and (action in (M.LOGIN, M.SIGN_UP) or "password" in fields or "confirm" in fields):
+            raise ValueError("Demo bağlantısında parola gönderilemez.")
         msg_id = msg_id or str(uuid.uuid4())
         header = {"type": action, "msg_id": msg_id, **fields}
         send_frame(self.sock, self.send_lock, header, payload)

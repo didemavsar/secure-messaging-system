@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from tests.auth_helpers import setup_tls
 
 from client.signup import SignUpError, sign_up_user
 from server.config import ServerConfig
@@ -66,6 +67,9 @@ class UserRegistryUnitTests(unittest.TestCase):
 
 
 class SignUpIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        setup_tls(self)
+
     def test_signup_insecure_and_does_not_open_chat_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -81,14 +85,10 @@ class SignUpIntegrationTests(unittest.TestCase):
             server.start()
             self.addCleanup(server.stop)
 
-            result = sign_up_user("127.0.0.1", server.port, "elif", "parola123", mode="insecure")
-            self.assertEqual(result["username"], "elif")
-            self.assertTrue(server.users.is_registered("elif"))
+            with self.assertRaises(SignUpError):
+                sign_up_user("127.0.0.1", server.port, "elif", "parola123", confirm="parola123", mode="insecure")
+            self.assertFalse(server.users.is_registered("elif"))
             self.assertEqual(_connected_after_close(server), [])
-
-            with self.assertRaises(SignUpError) as dup_ctx:
-                sign_up_user("127.0.0.1", server.port, "elif", "parola456", mode="insecure")
-            self.assertEqual(dup_ctx.exception.code, "USERNAME_TAKEN")
 
     def test_signup_secure_with_ecdh_and_dh(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -109,7 +109,7 @@ class SignUpIntegrationTests(unittest.TestCase):
                 "127.0.0.1",
                 server.port,
                 "elif",
-                "parola123",
+                "parola123", confirm="parola123",
                 mode="secure",
                 kex_algorithm=KeyExchangeAlgorithm.ECDH,
             )
@@ -117,7 +117,7 @@ class SignUpIntegrationTests(unittest.TestCase):
                 "127.0.0.1",
                 server.port,
                 "didem",
-                "parola456",
+                "parola456", confirm="parola456",
                 mode="secure",
                 kex_algorithm=KeyExchangeAlgorithm.DH_2048,
             )

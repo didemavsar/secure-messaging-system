@@ -200,7 +200,8 @@ class GroupPanel(QWidget):
         self.dialog_window = None
 
     def reset(self, host, port, username):
-        self.account = (host.casefold(), port, username)
+        scope = host.casefold() if self.client.mode.currentData() == "secure" else "demo:" + host.casefold()
+        self.account = (scope, port, username)
         self.data, self.scopes, self.pending = {}, {}, {}
         self.waiting = []
         self.list.clear()

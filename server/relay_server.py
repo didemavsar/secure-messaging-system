@@ -4,6 +4,8 @@ import json
 import logging
 import socket
 import threading
+import time
+from server.tls import server_context
 from typing import Any
 
 from server.config import ServerConfig
@@ -50,9 +52,12 @@ class RelayServer:
         self.config = config or ServerConfig()
         self.storage = FileStorageManager(self.config.received_dir)
         users_path = self.config.users_file or (self.config.received_dir.parent / "users.json")
-        self.users = UserRegistry(users_path)
+        self.users = UserRegistry(users_path if self.is_secure else None)
+        self._tls = server_context() if self.is_secure else None
+        self._attempts = {}
+        self._attempt_lock = threading.Lock()
         self.groups = GroupManager()
-        self.messages = MessageStore(self.config.db_path, limit=self.config.history_limit)
+        self.messages = MessageStore(self.config.db_path if self.is_secure else None, limit=self.config.history_limit)
         # Hazır olma denetimi ile kaydı, geçmiş okumasıyla aynı sırada tutar.
         # Böylece çevrim dışı saklanan bir mesaj ne kaybolur ne de iki kez beklemede kalır.
         self._delivery_lock = threading.Lock()
@@ -141,9 +146,15 @@ class RelayServer:
         for session in sessions:
             self.storage.abort_sender_transfers(session.client_id)
             try:
+                session.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 session.sock.close()
             except OSError:
                 pass
+
+        self.messages.close()
 
     def connected_client_ids(self) -> list[str]:
         with self._clients_lock:
@@ -183,23 +194,23 @@ class RelayServer:
             raise ProtocolError("İstemci kimliği boş olamaz.")
 
         with self._clients_lock:
+            if self._stop_event.is_set():
+                raise ProtocolError("Sunucu kapatılıyor.")
             existing = self._clients.get(clean_id)
             if existing is not None and existing is not session:
                 raise ProtocolError(f"Bu istemci kimliği zaten kullanımda: {clean_id}")
-            old_id = session.client_id
-            if old_id in self._clients and old_id != clean_id:
-                del self._clients[old_id]
+            self.messages.add_user(clean_id)
             session.client_id = clean_id
             session.registered = True
             self._clients[clean_id] = session
-        self.messages.add_user(clean_id)
         return clean_id
 
     def _unregister_session(self, session: ClientSession) -> None:
         with self._clients_lock:
             if self._clients.get(session.client_id) is session:
+                self.storage.abort_sender_transfers(session.client_id)
                 del self._clients[session.client_id]
-        self.storage.abort_sender_transfers(session.client_id)
+                session.registered = False
 
     def _resolve_targets(
         self,
@@ -326,31 +337,33 @@ class RelayServer:
         return True
 
     def _handle_client(self, client_sock: socket.socket, addr: tuple[str, int]) -> None:
-        session = ClientSession(
-            client_id=self._next_anon_id(),
-            sock=client_sock,
-            addr=addr,
-        )
-        with self._clients_lock:
-            self._clients[session.client_id] = session
-        logger.info("Bağlantı kabul edildi: %s:%s (id=%s)", addr[0], addr[1], session.client_id)
-
+        client_sock.settimeout(15)
+        if self._tls:
+            try:
+                client_sock = self._tls.wrap_socket(client_sock, server_side=True)
+            except OSError:
+                client_sock.close()
+                return
+        session = ClientSession(self._next_anon_id(), client_sock, addr)
         try:
             while not self._stop_event.is_set():
                 header, payload = read_frame(
                     client_sock,
                     max_header_bytes=self.config.max_header_bytes,
-                    max_payload_bytes=self.config.max_payload_bytes,
+                    max_payload_bytes=self.config.max_payload_bytes if session.registered else 4096,
                 )
+                if header["type"] == MessageType.LOGOUT:
+                    self._unregister_session(session)
+                    send_frame(session.sock, session.send_lock, make_ack(MessageType.LOGOUT, msg_id=header.get("msg_id")))
+                    break
                 self._dispatch_frame(session, header, payload)
-        except EOFError:
-            logger.info("Bağlantı kapandı: %s (%s:%s)", session.client_id, addr[0], addr[1])
-        except ProtocolError as exc:
-            logger.warning("Protokol hatası (%s): %s", session.client_id, exc)
-            self._send_error(session, "PROTOCOL_ERROR", str(exc))
-        except OSError as exc:
-            if not self._stop_event.is_set():
-                logger.warning("Soket hatası (%s): %s", session.client_id, exc)
+                del header, payload
+                if session.registered:
+                    client_sock.settimeout(None)
+        except (EOFError, OSError, UnicodeError):
+            pass
+        except ProtocolError:
+            self._send_error(session, "PROTOCOL_ERROR", "Geçersiz paket.")
         finally:
             self._unregister_session(session)
             try:
@@ -367,29 +380,16 @@ class RelayServer:
         msg_type = header["type"]
         msg_id = header.get("msg_id")
 
-        if msg_type == MessageType.SIGN_UP:
-            self._handle_sign_up(session, header, payload)
-            return
-
-        if msg_type == MessageType.REGISTER:
-            requested_id = str(header.get("client_id") or header.get("sender") or "")
+        if msg_type in (MessageType.SIGN_UP, MessageType.REGISTER, MessageType.LOGIN):
             try:
-                cid = self._register_session(session, requested_id)
-            except ProtocolError as exc:
-                self._send_error(session, "REGISTER_FAILED", str(exc), msg_id=msg_id)
-                return
-            logger.info("İstemci kayıt oldu: %s (%s:%s)", cid, session.addr[0], session.addr[1])
-            send_frame(
-                session.sock,
-                session.send_lock,
-                make_ack(
-                    MessageType.REGISTER,
-                    msg_id=msg_id,
-                    client_id=cid,
-                    mode=self.config.mode,
-                    connected_clients=self.connected_client_ids(),
-                ),
-            )
+                self._authenticate(session, header)
+            except UserRegistrationError as exc:
+                self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+            except ProtocolError:
+                self._send_error(session, "REGISTER_FAILED", "Bu kullanıcı zaten bağlı.", msg_id=msg_id)
+            return
+        if not session.registered:
+            self._send_error(session, "LOGIN_REQUIRED", "Önce giriş yapın.", msg_id=msg_id)
             return
 
         if msg_type == MessageType.PING:
@@ -505,50 +505,50 @@ class RelayServer:
             msg_id=msg_id,
         )
 
-    def _handle_sign_up(
-        self,
-        session: ClientSession,
-        header: dict[str, Any],
-        payload: bytes,
-    ) -> None:
-        msg_id = header.get("msg_id")
-        raw_payload = payload
-        if self.is_secure and (header.get("mode") == "SECURE" or session.aes_key is not None):
-            decoded = self._decode_incoming_payload(session, header, payload)
-            if decoded is None:
-                return
-            raw_payload = decoded
+    def _login(self, ip, username, password):
+        # Eşzamanlı istekler de doğrulama başlamadan önce kotadan düşer.
+        now = time.monotonic()
+        with self._attempt_lock:
+            self._attempts = {k: v for k, v in self._attempts.items() if v[-1] > now - 60}
+            attempts = [t for t in self._attempts.get(ip, []) if t > now - 60]
+            if len(attempts) >= 5:
+                raise UserRegistrationError("RATE_LIMIT", "Çok fazla deneme. Bir dakika sonra tekrar deneyin.")
+            self._attempts[ip] = attempts + [now]
+        name = self.users.authenticate(username, password)
+        if not name:
+            raise UserRegistrationError("INVALID_LOGIN", "Kullanıcı adı veya şifre hatalı")
+        with self._attempt_lock:
+            attempts = self._attempts.get(ip, [])
+            if now in attempts:
+                attempts.remove(now)
+            if not attempts:
+                self._attempts.pop(ip, None)
+        return name
 
-        credentials: dict[str, Any] = {}
-        if raw_payload:
-            try:
-                parsed = json.loads(raw_payload.decode("utf-8"))
-                if not isinstance(parsed, dict):
-                    raise ValueError("Kayıt verisi JSON nesnesi olmalıdır.")
-                credentials = parsed
-            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                self._send_error(session, "INVALID_SIGNUP_PAYLOAD", str(exc), msg_id=msg_id)
-                return
-
-        username = credentials.get("username", header.get("username"))
-        password = credentials.get("password", header.get("password"))
-        try:
+    def _authenticate(self, session, header):
+        action, mid = header["type"], header.get("msg_id")
+        if session.registered:
+            raise UserRegistrationError("ALREADY_LOGGED_IN", "Oturum zaten açık.")
+        username, password = header.get("username"), header.get("password")
+        if not self.is_secure:
+            if action != MessageType.REGISTER or {"password", "confirm", "username"}.intersection(header):
+                raise UserRegistrationError("DEMO_ONLY", "Demoda hesap işlemleri kapalı.")
+            name = header.get("client_id")
+            if not isinstance(name, str) or name.strip().casefold() in ("", "auto", "other"):
+                raise UserRegistrationError("INVALID_USERNAME", "Geçersiz demo adı.")
+        elif action == MessageType.LOGIN:
+            name = self._login(session.addr[0], username, password)
+        else:
+            if password != header.get("confirm"):
+                raise UserRegistrationError("PASSWORD_MISMATCH", "Şifreler eşleşmiyor.")
             record = self.users.register_user(username, password)
-        except UserRegistrationError as exc:
-            self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
+            send_frame(session.sock, session.send_lock, make_ack(action, msg_id=mid, **record))
             return
 
-        logger.info("Yeni üye kaydı oluşturuldu: %s", record["username"])
-        send_frame(
-            session.sock,
-            session.send_lock,
-            make_ack(
-                MessageType.SIGN_UP,
-                msg_id=msg_id,
-                username=record["username"],
-                created_at=record["created_at"],
-            ),
-        )
+        cid = self._register_session(session, name)
+        send_frame(session.sock, session.send_lock, make_ack(
+            action, msg_id=mid, client_id=cid, mode=self.config.mode,
+            connected_clients=self.connected_client_ids()))
 
     def _handle_kex_init(self, session: ClientSession, header: dict[str, Any]) -> None:
         msg_id = header.get("msg_id")
@@ -604,14 +604,6 @@ class RelayServer:
         session.aes_key = aes_key
         session.kex_algorithm = str(metrics["algorithm"])
         session.pending_kex = None
-        logger.info(
-            "[GÜVENLİ MOD] Anahtar değişimi tamamlandı (%s, %s): keygen=%.3f ms, toplam=%.3f ms, %s byte",
-            session.client_id,
-            metrics["algorithm"],
-            metrics["keygen_ms"],
-            metrics["exchange_ms"],
-            metrics["packet_bytes"],
-        )
         send_frame(
             session.sock,
             session.send_lock,
@@ -627,13 +619,6 @@ class RelayServer:
             self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
             return
 
-        logger.info(
-            "[%s] Grup oluşturuldu: %s (%s) -> kurucu=%s",
-            self.mode_label,
-            group.group_name,
-            group.group_id,
-            session.client_id,
-        )
         send_frame(
             session.sock,
             session.send_lock,
@@ -661,14 +646,6 @@ class RelayServer:
             self._send_error(session, exc.code, exc.detail, msg_id=msg_id)
             return
 
-        logger.info(
-            "[%s] Gruba üye eklendi: %s (%s) <- %s (ekleyen: %s)",
-            self.mode_label,
-            group.group_name,
-            group.group_id,
-            member_id,
-            session.client_id,
-        )
         send_frame(
             session.sock,
             session.send_lock,
@@ -774,26 +751,6 @@ class RelayServer:
         relay_header["sender"] = session.client_id
         if message_id is not None:
             relay_header["message_id"] = message_id
-        target_names = ", ".join([t.client_id for t in targets] + [f"{u} (çevrim dışı)" for u in stored_for])
-
-        if is_group and group_id is not None:
-            logger.info(
-                "[%s] [Grup:%s] [%s -> %s] METİN: %s",
-                self.mode_label,
-                group_id,
-                session.client_id,
-                target_names,
-                text,
-            )
-        else:
-            logger.info(
-                "[%s] [%s -> %s] METİN: %s",
-                self.mode_label,
-                session.client_id,
-                target_names,
-                text,
-            )
-
         relayed_to = self._relay_to_targets(
             targets,
             relay_header,
@@ -910,13 +867,6 @@ class RelayServer:
         with self._delivery_lock:
             messages = self.messages.fetch_history(session.client_id)
         unread = sum(1 for m in messages if m["unread"])
-        logger.info(
-            "[%s] Geçmiş gönderildi: %s -> %s mesaj (%s çevrim dışıyken gelen)",
-            self.mode_label,
-            session.client_id,
-            len(messages),
-            unread,
-        )
         payload = json.dumps({"messages": messages}, ensure_ascii=False).encode("utf-8")
         ack = make_ack(MessageType.HISTORY, msg_id=msg_id, count=len(messages), unread=unread)
         ack, payload = self._prepare_outgoing_payload(session, ack, payload)
@@ -983,13 +933,6 @@ class RelayServer:
         relay_header = dict(header)
         relay_header["sender"] = session.client_id
         self._relay_to_targets(targets, relay_header, b"", encrypt_payload=False)
-        logger.info(
-            "[%s] PDF aktarımı başladı: %s -> %s (%s)",
-            self.mode_label,
-            session.client_id,
-            ", ".join(t.client_id for t in targets),
-            filename,
-        )
 
     def _handle_file_chunk(
         self,
@@ -1056,13 +999,6 @@ class RelayServer:
         relay_header["sender"] = session.client_id
         relayed_to = self._relay_to_targets(targets, relay_header, b"", encrypt_payload=False)
 
-        logger.info(
-            "[%s] PDF kaydedildi ve iletildi: %s (%s byte) -> %s",
-            self.mode_label,
-            saved_info["saved_as"],
-            saved_info["bytes_received"],
-            ", ".join(relayed_to),
-        )
         ack_extra: dict[str, Any] = {"relayed_to": relayed_to, **saved_info}
         if group_id is not None:
             ack_extra["group_id"] = group_id
@@ -1109,13 +1045,6 @@ class RelayServer:
             encrypt_payload=self.is_secure,
         )
 
-        logger.info(
-            "[%s] PDF kaydedildi ve iletildi: %s (%s byte) -> %s",
-            self.mode_label,
-            saved_info["saved_as"],
-            saved_info["bytes_received"],
-            ", ".join(relayed_to),
-        )
         ack_extra: dict[str, Any] = {"relayed_to": relayed_to, **saved_info}
         if group_id is not None:
             ack_extra["group_id"] = group_id

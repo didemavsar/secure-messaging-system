@@ -12,3 +12,7 @@ server/received_files/*
 server/users.json
 server/messages.sqlite3*
 server/.users.key
+
+server/server.key
+server/server.crt
+server/demo/
