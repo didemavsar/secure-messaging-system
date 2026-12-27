@@ -45,6 +45,7 @@ class ClientSession:
     kex_algorithm: str | None = None
     pending_kex: PendingKeyExchange | None = None
     registered: bool = False
+    kex_metrics: dict[str, Any] | None = None
 
 
 def _file_context(header, is_group):
@@ -654,7 +655,15 @@ class RelayServer:
 
         session.aes_key = aes_key
         session.kex_algorithm = str(metrics["algorithm"])
+        session.kex_metrics = metrics
         session.pending_kex = None
+        if self.is_secure and session.registered:
+            logger.info(
+                "Anahtar değişimi | kullanıcı=%s | algoritma=%s | "
+                "anahtar üretimi=%.3f ms | değişim=%.3f ms | paket=%d bayt",
+                session.client_id, metrics["algorithm"], metrics["keygen_ms"],
+                metrics["exchange_ms"], metrics["packet_bytes"],
+            )
         send_frame(
             session.sock,
             session.send_lock,
