@@ -55,6 +55,41 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(window.currentIndex(), 0)
         self.assertIsNone(window.aes_key)
 
+    def test_client_chooses_mode(self):
+        """Sunucu iki modu birden açar. Modu istemci giriş ekranında seçer."""
+        self.app = QApplication.instance() or QApplication([])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        location = patch("client.group_chat.QStandardPaths.writableLocation", return_value=str(root))
+        location.start()
+        self.addCleanup(location.stop)
+        setup_tls(self)
+        demo = RelayServer(ServerConfig(mode="insecure", host="127.0.0.1", port=0,
+                                        received_dir=root / "demo"))
+        server = self.server = RelayServer(ServerConfig(mode="secure", host="127.0.0.1", port=0,
+                                                        received_dir=root / "server"), demo=demo)
+        server.users.register_user("Ada", "test123")
+        server.start()
+        self.addCleanup(server.stop)
+        self.windows = []
+        a = self.connect_client("Ada", "secure")
+        b = self.connect_client("Ece", "insecure")
+        c = self.connect_client("Zeynep", "insecure")
+        self.assertEqual(server.connected_client_ids(), ["Ada"])
+        self.assertEqual(demo.connected_client_ids(), ["Ece", "Zeynep"])
+        b.commands.put("list")
+        self.wait_for(lambda: "Zeynep" in b.online)
+        b.open_chat("Zeynep")
+        self.wait_for(b.submit.isEnabled)
+        b.input.setText("Demo mesajı")
+        b.submit.click()
+        self.wait_for(lambda: c.history["Ece"])
+        self.assertEqual(c.history["Ece"][0][1], "Demo mesajı")
+        # Güvenli ve demo kullanıcıları birbirini görmez.
+        self.assertNotIn("Ada", b.online)
+        self.assertFalse(a.online)
+
     def test_private_delivery(self):
         self.check_delivery("insecure")
 
