@@ -107,6 +107,21 @@ class SecureRelayServerTests(unittest.TestCase):
         self.server.stop()
         self._tmp_dir.cleanup()
 
+    def test_kex_metrics_are_per_connection(self):
+        with logged_in(self.server.port, "Ada") as a, logged_in(self.server.port, "Ece") as b:
+            ada = self.server._get_session("Ada")
+            ece = self.server._get_session("Ece")
+            with self.assertLogs("secure_messaging_server", level="INFO") as logs:
+                _, first = _client_key_exchange(a, KeyExchangeAlgorithm.ECDH)
+                self.assertIsNone(ece.kex_metrics)
+                _, second = _client_key_exchange(b, KeyExchangeAlgorithm.RSA_2048)
+            for session, ack, line in zip((ada, ece), (first, second), logs.output, strict=True):
+                for field in ("algorithm", "keygen_ms", "exchange_ms", "packet_bytes"):
+                    self.assertEqual(session.kex_metrics[field], ack[field])
+                self.assertIn(f"kullanıcı={session.client_id}", line)
+                self.assertIn(f"değişim={ack['exchange_ms']:.3f} ms", line)
+                self.assertNotIn(ack["key_fingerprint"], line)
+
     def test_bad_signatures_are_not_stored_or_relayed(self):
         a, key, _ = _connect_secure("127.0.0.1", self.server.port, "Ada", KeyExchangeAlgorithm.ECDH)
         self.addCleanup(a.close)
