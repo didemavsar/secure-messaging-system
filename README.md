@@ -58,15 +58,28 @@ Sistem aynı ağda en az 2 bilgisayarda çalıştırılır:
   pip install -r requirements.txt
   ```
 
-### Sunucuyu Başlatma (Bilgisayar 1)
-Güvensiz Mod:
+### TLS Sertifikası (bir kez)
+Güvenli mod TLS kullanır. Sunucu bilgisayarında, istemcilerin bağlanacağı IP adresiyle sertifika oluşturulur:
 ```bash
-python -m server.main --host 0.0.0.0 --port 5555 --mode insecure
+python -m server.tls 192.168.1.20
+```
+Bu komut `server/server.crt` ve `server/server.key` dosyalarını oluşturur. `server.crt` dosyası istemci bilgisayarlarında da projenin `server/` klasörüne kopyalanmalıdır; `server.key` paylaşılmaz.
+
+### Sunucuyu Başlatma (Bilgisayar 1)
+```bash
+python -m server.main --host 0.0.0.0 --port 5555
 ```
 
-Güvenli Mod:
+Varsayılan `--mode both` ile sunucu aynı portta iki modu birden kabul eder; **mod istemcinin giriş ekranında seçilir**:
+- **Güvenli:** TLS bağlantısı, kullanıcı adı + şifre ile kayıt/giriş, anahtar dağıtımı ve AES-128 şifreleme.
+- **Güvensiz demo:** Düz TCP, yalnızca kullanıcı adı; içerik Wireshark'ta okunur.
+
+Sunucu bağlantının ilk baytından modu anlar (TLS el sıkışması `0x16`, protokol başlığı `{` ile başlar). Güvenli ve demo kullanıcıları ayrı tutulur: birbirlerini listede görmez ve birbirine mesaj gönderemez.
+
+Tek modla çalıştırmak için:
 ```bash
 python -m server.main --host 0.0.0.0 --port 5555 --mode secure
+python -m server.main --host 0.0.0.0 --port 5555 --mode insecure
 ```
 
 Windows Güvenlik Duvarı engellerse TCP `5555` portuna izin verilmelidir:
