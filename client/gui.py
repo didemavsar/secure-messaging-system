@@ -658,6 +658,9 @@ class Client(QStackedWidget):
 
     def render(self):
         area, col = box()
+        # Önce pencereye bağla: stil (yazı tipi, iç boşluk) uygulanmadan ölçülen baloncuk
+        # çok kısa kalır ve uzun sohbette yazı kırpılıp görünmez olur.
+        self.scroll.setWidget(area)
         col.addStretch()
         if not self.target:
             col.addWidget(label("Mesaj göndermek için bir kişi veya grup seç.", "muted"), 0, Qt.AlignCenter)
@@ -686,7 +689,6 @@ class Client(QStackedWidget):
             details.setWordWrap(False)
             details.setAlignment(align | Qt.AlignVCenter)
             col.addWidget(details, 0, align)
-        self.scroll.setWidget(area)
         QTimer.singleShot(0,self.bottom)
 
     def bottom(self):
