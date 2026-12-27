@@ -7,6 +7,7 @@ from .group_chat import GroupKey
 import base64
 import json
 from crypto.key_exchange import decrypt_frame_payload
+from crypto.signatures import pdf_summary, sign, verify
 import re
 import time
 import tempfile
@@ -68,6 +69,11 @@ def send_packet(conn, peer, op, token, aes_key, msg_id=None, **fields):
         conn.send(M.TEXT, target=peer, mode="INSECURE", msg_id=mid, **packet)
     else:
         # Başlık şifrelenmez. Dosya içeriğini ve erişim bilgisini gövdede taşı.
+        if op == "offer":
+            # Geçmişte erişim kodu tutulmaz. Gösterilecek metni ayrıca imzala.
+            summary = dict(type=M.TEXT, msg_id=mid, sender=conn.username, target=peer)
+            sign(conn.signer, summary, pdf_summary(packet).encode())
+            packet["summary_signature"] = summary["signature"]
         conn.send(M.TEXT, json.dumps(packet).encode(), target=peer, aes_key=aes_key,
                   msg_id=mid, halka_pdf=True)
 
@@ -224,6 +230,7 @@ class Cards:
         try:
             if w.aes_key is not None:
                 payload = decrypt_frame_payload(w.aes_key, h, payload)
+                verify(h, payload)
             elif h.get("mode") == "SECURE":
                 raise ValueError
             if h["type"] == M.GROUP_FILE_START:

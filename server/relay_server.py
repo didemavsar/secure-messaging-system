@@ -5,6 +5,7 @@ import socket
 import threading
 import time
 from server.tls import server_context
+from crypto.signatures import pdf_summary, verify
 from typing import Any
 
 from server.config import ServerConfig
@@ -305,7 +306,15 @@ class RelayServer:
             return None
 
         try:
-            return decrypt_frame_payload(session.aes_key, header, payload, from_server=False)
+            plaintext = decrypt_frame_payload(session.aes_key, header, payload, from_server=False)
+            # İstemcinin bildirdiği kimliğe veya paketteki açık anahtara güvenme.
+            header["sender"] = session.client_id
+            header["signing_key"] = self.users.signing_key(session.client_id)
+            try:
+                verify(header, plaintext)
+            except ValueError as exc:
+                raise SecurityError("INVALID_SIGNATURE", str(exc)) from exc
+            return plaintext
         except SecurityError as exc:
             if header["type"] in (MessageType.FILE_CHUNK, MessageType.GROUP_FILE_CHUNK,
                                   MessageType.FILE_END, MessageType.GROUP_FILE_END):
@@ -542,6 +551,10 @@ class RelayServer:
         if session.registered:
             raise UserRegistrationError("ALREADY_LOGGED_IN", "Oturum zaten açık.")
         username, password = header.get("username"), header.get("password")
+        key = header.get("signing_key")
+        if self.is_secure and key is not None:
+            if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+                raise UserRegistrationError("INVALID_KEY", "Geçersiz Ed25519 açık anahtarı.")
         if not self.is_secure:
             if action != MessageType.REGISTER or {"password", "confirm", "username"}.intersection(header):
                 raise UserRegistrationError("DEMO_ONLY", "Demoda hesap işlemleri kapalı.")
@@ -550,10 +563,12 @@ class RelayServer:
                 raise UserRegistrationError("INVALID_USERNAME", "Geçersiz demo adı.")
         elif action == MessageType.LOGIN:
             name = self._login(session.addr[0], username, password)
+            if key is not None or self.users.signing_key(name) is not None:
+                self.users.bind_signing_key(name, key)
         else:
             if password != header.get("confirm"):
                 raise UserRegistrationError("PASSWORD_MISMATCH", "Şifreler eşleşmiyor.")
-            record = self.users.register_user(username, password)
+            record = self.users.register_user(username, password, key)
             send_frame(session.sock, session.send_lock, make_ack(action, msg_id=mid, **record))
             return
 
@@ -798,9 +813,18 @@ class RelayServer:
         if (not isinstance(name, str) or len(name) > 255 or not name.isprintable()
                 or not name.lower().endswith(".pdf") or type(size) is not int or size <= 0):
             return
+        summary = pdf_summary(packet)
+        signature = packet.get("summary_signature") if self.is_secure else None
+        if self.is_secure:
+            fields = dict(type=MessageType.TEXT, sender=sender, target=peer, msg_id=header.get("msg_id"),
+                          signing_key=header["signing_key"], signature=signature)
+            try:
+                verify(fields, summary.encode())
+            except ValueError:
+                return
         copies = {sender: (peer, True), peer: (sender, True)}
         with self._delivery_lock:
-            self.messages.save(sender, f"PDF · {name} ({size} bayt)", copies, is_group=False)
+            self.messages.save(sender, summary, copies, msg_id=header.get("msg_id"), signature=signature)
 
     def _is_storable_text(self, session: ClientSession, header: dict[str, Any], is_group: bool) -> bool:
         """Veritabanına yalnız kayıtlı kullanıcıların gerçek sohbet mesajları yazılır.
@@ -859,7 +883,8 @@ class RelayServer:
                     offline.append(uid)
             copies = {uid: (chat_for[uid], uid not in offline) for uid in recipients}
             copies.setdefault(sender, (own_chat, True))
-            message_id = self.messages.save(sender, text, copies, is_group=is_group)
+            message_id = self.messages.save(sender, text, copies, is_group=is_group,
+                                            msg_id=msg_id, signature=header.get("signature") if self.is_secure else None)
         return ready, group_id, offline, message_id
 
     def _handle_history(self, session: ClientSession, header: dict[str, Any]) -> None:
@@ -878,6 +903,9 @@ class RelayServer:
 
         with self._delivery_lock:
             messages = self.messages.fetch_history(session.client_id)
+        if self.is_secure:
+            for message in messages:
+                message["signing_key"] = self.users.signing_key(message["sender"])
         unread = sum(1 for m in messages if m["unread"])
         payload = json.dumps({"messages": messages}, ensure_ascii=False).encode("utf-8")
         ack = make_ack(MessageType.HISTORY, msg_id=msg_id, count=len(messages), unread=unread)

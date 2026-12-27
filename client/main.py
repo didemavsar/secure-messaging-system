@@ -189,7 +189,9 @@ def main():
             connection.close()
     except (KeyboardInterrupt, EOFError):
         print("\nÇıkış yapıldı.")
-    except (OSError, UnicodeError) as exc:
+    except ValueError as exc:
+        print(f"[HATA] {exc}")
+    except OSError as exc:
         print(f"[HATA] Bağlantı veya veri aktarımı başarısız. IP ve portu kontrol et. {exc}")
 
 

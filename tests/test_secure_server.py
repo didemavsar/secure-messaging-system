@@ -6,7 +6,8 @@ import secrets
 import socket
 import tempfile
 import unittest
-from tests.auth_helpers import setup_tls, logged_in
+from tests.auth_helpers import setup_tls, logged_in, signed
+from crypto.signatures import public_hex, verify
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_padding
@@ -77,9 +78,9 @@ def _client_key_exchange(sock: socket.socket, algorithm: str) -> tuple[bytes, di
     return aes_key, ack_h
 
 
-def _secure_frame(key, header, data=b""):
+def _secure_frame(sender, key, header, data=b""):
     """Gerçek istemciyle aynı doğrulanmış çerçeveyi üretir."""
-    return encode_frame(*encrypt_frame_payload(key, header, data))
+    return encode_frame(*encrypt_frame_payload(key, signed(sender, header, data), data))
 
 
 def _connect_secure(host: str, port: int, client_id: str, algorithm: str) -> tuple[socket.socket, bytes, dict]:
@@ -105,6 +106,25 @@ class SecureRelayServerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.server.stop()
         self._tmp_dir.cleanup()
+
+    def test_bad_signatures_are_not_stored_or_relayed(self):
+        a, key, _ = _connect_secure("127.0.0.1", self.server.port, "Ada", KeyExchangeAlgorithm.ECDH)
+        self.addCleanup(a.close)
+        b, dest, _ = _connect_secure("127.0.0.1", self.server.port, "Ece", KeyExchangeAlgorithm.ECDH)
+        self.addCleanup(b.close)
+        h = dict(type="TEXT", target="Ece", msg_id="1")
+        forged = signed(b, h, b"bad")
+        forged["signing_key"] = public_hex(b.signer)
+        for bad in (h, signed(a, h, b"original"), forged):
+            a.sendall(encode_frame(*encrypt_frame_payload(key, bad, b"bad")))
+            self.assertEqual(read_frame(a)[0]["code"], "INVALID_SIGNATURE")
+        self.assertEqual(self.server.messages.fetch_history("Ece"), [])
+        good = signed(a, h, b"ok")
+        a.sendall(encode_frame(*encrypt_frame_payload(key, good, b"ok")))
+        received, body = read_frame(b)
+        self.assertEqual(received["signature"], good["signature"])
+        self.assertEqual(received["signing_key"], public_hex(a.signer))
+        verify(received, decrypt_frame_payload(dest, received, body))
 
     def test_all_four_key_exchange_methods_and_metrics(self) -> None:
         for idx, algo in enumerate(
@@ -135,15 +155,15 @@ class SecureRelayServerTests(unittest.TestCase):
         for fault in ("tag", "index", "digest"):
             fields = dict(msg_id=fault, target="ece", filename="test.pdf")
             start = dict(fields, type=MessageType.FILE_START, total_size=3)
-            sender.sendall(_secure_frame(key, start))
+            sender.sendall(_secure_frame(sender, key, start))
             chunk = dict(fields, type=MessageType.FILE_CHUNK, chunk_index=int(fault == "index"))
-            h, ct = encrypt_frame_payload(key, chunk, b"pdf")
+            h, ct = encrypt_frame_payload(key, signed(sender, chunk, b"pdf"), b"pdf")
             if fault == "tag":
                 tag = base64.b64decode(h["tag"])
                 h["tag"] = base64.b64encode(bytes([tag[0] ^ 1]) + tag[1:]).decode()
             sender.sendall(encode_frame(h, ct))
             if fault == "digest":
-                sender.sendall(_secure_frame(key, dict(start, type=MessageType.FILE_END, sha256="0"*64)))
+                sender.sendall(_secure_frame(sender, key, dict(start, type=MessageType.FILE_END, sha256="0"*64)))
             error, _ = read_frame(sender)
             self.assertEqual(error["type"], MessageType.ERROR)
             self.assertEqual(error["msg_id"], fault)
@@ -156,7 +176,7 @@ class SecureRelayServerTests(unittest.TestCase):
         try:
             secret_msg = "Bu gizli metin Wiresharkta okunmamali!"
 
-            wire_frame = _secure_frame(k1,
+            wire_frame = _secure_frame(c1, k1,
                 {
                     "type": MessageType.TEXT,
                     "mode": "SECURE",
@@ -182,7 +202,7 @@ class SecureRelayServerTests(unittest.TestCase):
 
             # Şifreli tek-çerçeve PDF gönderimi ve sunucu diskinde açık PDF olarak kaydı
 
-            pdf_wire = _secure_frame(k1,
+            pdf_wire = _secure_frame(c1, k1,
                 {
                     "type": MessageType.PDF,
                     "mode": "SECURE",
@@ -198,6 +218,7 @@ class SecureRelayServerTests(unittest.TestCase):
             rx_pdf_h, rx_pdf_p = read_frame(c2)
             self.assertNotIn(b"%PDF-1.4", rx_pdf_p)
             plain_pdf = decrypt_frame_payload(k2, rx_pdf_h, rx_pdf_p)
+            verify(rx_pdf_h, plain_pdf)
             self.assertEqual(plain_pdf, SAMPLE_PDF)
 
             ack_pdf, _ = read_frame(c1)
@@ -223,7 +244,7 @@ class SecureRelayServerTests(unittest.TestCase):
             msg = "Şifreli grup mesajı!"
 
             c1.sendall(
-                _secure_frame(k1,
+                _secure_frame(c1, k1,
                     {
                         "type": MessageType.GROUP_TEXT,
                         "group_id": gid,
@@ -240,12 +261,13 @@ class SecureRelayServerTests(unittest.TestCase):
                 self.assertEqual(h["type"], MessageType.GROUP_TEXT)
                 self.assertEqual(h["mode"], "SECURE")
                 plain = decrypt_frame_payload(key, h, p).decode("utf-8")
+                verify(h, plain.encode())
                 self.assertEqual(plain, msg)
 
             # Parçalı şifreli grup PDF
             sha = hashlib.sha256(SAMPLE_PDF).hexdigest()
             c2.sendall(
-                _secure_frame(k2,
+                _secure_frame(c2, k2,
                     {
                         "type": MessageType.GROUP_FILE_START,
                         "group_id": gid,
@@ -259,7 +281,7 @@ class SecureRelayServerTests(unittest.TestCase):
                 chunk_plain = SAMPLE_PDF[off : off + 8192]
 
                 c2.sendall(
-                    _secure_frame(k2,
+                    _secure_frame(c2, k2,
                         {
                             "type": MessageType.GROUP_FILE_CHUNK,
                             "group_id": gid,
@@ -271,7 +293,7 @@ class SecureRelayServerTests(unittest.TestCase):
                     )
                 )
             c2.sendall(
-                _secure_frame(k2,
+                _secure_frame(c2, k2,
                     {
                         "type": MessageType.GROUP_FILE_END,
                         "group_id": gid,
@@ -291,14 +313,20 @@ class SecureRelayServerTests(unittest.TestCase):
                 sh, _ = read_frame(sock)
                 self.assertEqual(sh["type"], MessageType.GROUP_FILE_START)
                 self.assertEqual(decrypt_frame_payload(key, sh, b""), b"")
+                verify(sh, b"")
                 assembled = bytearray()
                 while True:
                     h, p = read_frame(sock)
                     if h["type"] == MessageType.GROUP_FILE_CHUNK:
                         self.assertNotIn(b"%PDF-1.4", p)
-                        assembled.extend(decrypt_frame_payload(key, h, p))
+                        chunk = decrypt_frame_payload(key, h, p)
+                        verify(h, chunk)
+                        with self.assertRaises(ValueError):
+                            verify(dict(h, chunk_index=-1), chunk)
+                        assembled.extend(chunk)
                     elif h["type"] == MessageType.GROUP_FILE_END:
                         self.assertEqual(decrypt_frame_payload(key, h, p), b"")
+                        verify(h, b"")
                         break
                     else:
                         self.fail(f"Beklenmeyen tip: {h['type']}")

@@ -4,6 +4,9 @@ import tempfile
 import time
 import unittest
 from tests.auth_helpers import setup_tls
+from client.signing import client_key
+from crypto.signatures import public_hex
+from server import tls
 
 from client.signup import SignUpError, sign_up_user
 from server.config import ServerConfig
@@ -140,6 +143,18 @@ class SignUpIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(r1["username"], "elif")
             self.assertEqual(r2["username"], "didem")
+            with tls.connect("127.0.0.1", server.port) as sock:
+                pending, _ = client_key(sock, "Ada", "test123")
+                recovered, confirm = client_key(sock, "ada", "test123")
+                self.assertEqual(public_hex(pending), public_hex(recovered))
+                confirm()
+                key, save = client_key(sock, "Elif", "parola123")
+                self.assertIsNone(save)
+                self.assertEqual(public_hex(key), server.users.signing_key("elif"))
+                with self.assertRaises(ValueError):
+                    client_key(sock, "elif", "wrong")
+                with self.assertRaises(UserRegistrationError):
+                    server.users.bind_signing_key("elif", server.users.signing_key("didem"))
             self.assertEqual(server.users.list_usernames(), ["didem", "elif"])
             self.assertEqual(_connected_after_close(server), [])
 

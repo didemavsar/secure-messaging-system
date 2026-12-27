@@ -4,7 +4,8 @@ import socket
 import tempfile
 import time
 import unittest
-from tests.auth_helpers import setup_tls, logged_in
+from tests.auth_helpers import setup_tls, logged_in, signed
+from crypto.signatures import verify_history
 
 from crypto.key_exchange import (
     decrypt_frame_payload,
@@ -333,7 +334,7 @@ class SecureServerHistoryTests(unittest.TestCase):
             ada_key = self._kex(ada)
             header = {"type": MessageType.TEXT, "target": "Ece", "msg_id": "s"}
             _wait_offline(self.server, "Ece")
-            ada.sendall(encode_frame(*encrypt_frame_payload(ada_key, header, b"gizli not")))
+            ada.sendall(encode_frame(*encrypt_frame_payload(ada_key, signed(ada, header, b"gizli not"), b"gizli not")))
             ack, _ = read_frame(ada)
             self.assertEqual(ack["stored_for"], ["Ece"])
 
@@ -349,6 +350,9 @@ class SecureServerHistoryTests(unittest.TestCase):
                 self.assertNotIn("gizli not".encode("utf-8"), raw)
                 messages = json.loads(decrypt_frame_payload(ece_key, header, raw))["messages"]
                 self.assertEqual([m["body"] for m in messages], ["gizli not"])
+                verify_history(messages[0], "Ece")
+                with self.assertRaises(ValueError):
+                    verify_history(dict(messages[0], body="changed"), "Ece")
                 self.assertTrue(messages[0]["unread"])
             finally:
                 ece.close()

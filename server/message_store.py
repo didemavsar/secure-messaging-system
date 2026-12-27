@@ -52,6 +52,10 @@ class MessageStore:
         self._lock = threading.Lock()
         with self._lock, self._db:
             self._db.executescript(SCHEMA)
+            columns = {row[1] for row in self._db.execute("PRAGMA table_info(messages)")}
+            for column in ("msg_id", "signature"):
+                if column not in columns:
+                    self._db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -72,6 +76,8 @@ class MessageStore:
         body: str,
         copies: dict[str, tuple[str, bool]],
         is_group: bool = False,
+        msg_id: str | None = None,
+        signature: str | None = None,
     ) -> int:
         """Bir mesajı her alıcı için kaydeder ve ortak mesaj numarasını döndürür.
 
@@ -88,10 +94,10 @@ class MessageStore:
                 "SELECT value FROM counters WHERE name='msg_key'"
             ).fetchone()[0]
             self._db.executemany(
-                "INSERT INTO messages(msg_key, owner, chat, is_group, sender, body, created_at, delivered) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO messages(msg_key, owner, chat, is_group, sender, body, created_at, delivered, msg_id, signature) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
-                    (msg_key, owner, chat, int(is_group), sender, body, created_at, int(delivered))
+                    (msg_key, owner, chat, int(is_group), sender, body, created_at, int(delivered), msg_id, signature)
                     for owner, (chat, delivered) in copies.items()
                 ],
             )
@@ -103,12 +109,12 @@ class MessageStore:
         """Her sohbetin teslim edilmemişlerini ve onlardan önceki son ``limit`` mesajını döndürür."""
         with self._lock, self._db:
             unread = self._db.execute(
-                "SELECT id, msg_key, chat, is_group, sender, body, created_at, delivered "
+                "SELECT id, msg_key, chat, is_group, sender, body, created_at, delivered, msg_id, signature "
                 "FROM messages WHERE owner=? AND delivered=0 ORDER BY id",
                 (owner,),
             ).fetchall()
             earlier = self._db.execute(
-                "SELECT id, msg_key, chat, is_group, sender, body, created_at, delivered FROM ("
+                "SELECT id, msg_key, chat, is_group, sender, body, created_at, delivered, msg_id, signature FROM ("
                 "  SELECT *, ROW_NUMBER() OVER (PARTITION BY chat, is_group ORDER BY id DESC) AS sira"
                 "  FROM messages WHERE owner=? AND delivered=1"
                 ") WHERE sira <= ?",
@@ -129,8 +135,9 @@ class MessageStore:
                 "body": body,
                 "created_at": created_at,
                 "unread": not delivered,
+                **({"msg_id": mid, "signature": signature} if signature else {}),
             }
-            for _, msg_key, chat, is_group, sender, body, created_at, delivered in rows
+            for _, msg_key, chat, is_group, sender, body, created_at, delivered, mid, signature in rows
         ]
 
     def count(self, owner: str, chat: str | None = None) -> tuple[int, int]:

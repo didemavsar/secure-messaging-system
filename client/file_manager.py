@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from crypto.key_exchange import decrypt_frame_payload
+from crypto.signatures import verify
 from server.protocol import MessageType as M
 from server.security import SecurityError
 from .direct import is_peer
@@ -240,6 +241,7 @@ class FileManager:
         try:
             if self.aes_key is not None:
                 payload = decrypt_frame_payload(self.aes_key, header, payload)
+                verify(header, payload)
             elif header.get("mode") == "SECURE":
                 raise ValueError("AES anahtarı eksik.")
             if header["type"] == M.FILE_START:

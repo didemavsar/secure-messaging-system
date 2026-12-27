@@ -7,6 +7,7 @@ from crypto.key_exchange import (
 )
 from server.protocol import KeyExchangeAlgorithm, MessageType
 from server.security import SecurityError
+from crypto.signatures import verify
 from .file_manager import FileManager
 from .direct import addressed_to
 
@@ -73,6 +74,9 @@ class MessageHandler:
                     return "[HATA] Şifreli mesaj için AES anahtarı hazır değil."
                 try:
                     payload = decrypt_frame_payload(self.aes_key, header, payload)
+                    verify(header, payload)
+                except ValueError as exc:
+                    return f"[HATA] {exc}"
                 except SecurityError as exc:
                     return f"[HATA] {exc.detail}"
             return chat_line(header["sender"], payload.decode("utf-8", "replace"))

@@ -6,6 +6,8 @@ import uuid
 from server.protocol import MessageType as M, ProtocolError, read_frame, send_frame
 from server.security import encrypt_frame_payload
 from .direct import is_peer
+from .signing import client_key
+from crypto.signatures import SIGNED, public_hex, sign
 
 
 class Connection:
@@ -14,6 +16,7 @@ class Connection:
     def __init__(self, host, port, events, *, secure=True):
         self.events = events
         self.secure = secure
+        self.signer = self.save_key = self.username = None
         self.sock = tls.connect(host, port) if secure else socket.create_connection((host, port), timeout=8)
         self.sock.settimeout(None)
         self.send_lock = threading.Lock()
@@ -31,6 +34,14 @@ class Connection:
             raise ValueError("Demo bağlantısında parola gönderilemez.")
         msg_id = msg_id or str(uuid.uuid4())
         header = {"type": action, "msg_id": msg_id, **fields}
+        if self.secure and action == M.LOGIN:
+            self.signer, self.save_key = client_key(self.sock, fields["username"], fields["password"])
+            header["signing_key"] = public_hex(self.signer)
+        if self.secure and action in SIGNED:
+            if not self.username or aes_key is None:
+                raise ValueError("Güvenli oturum hazır değil.")
+            header["sender"] = self.username
+            sign(self.signer, header, payload)
         # Kimlik ve hedef kesinleşince başlığı AAD olarak bağla.
         if aes_key is not None:
             header, payload = encrypt_frame_payload(aes_key, header, payload)
@@ -43,6 +54,11 @@ class Connection:
         try:
             while not self.closed.is_set():
                 header, payload = read_frame(self.sock)
+                if self.secure and header["type"] == M.ACK and header.get("action") == M.LOGIN:
+                    if self.save_key:
+                        self.save_key()
+                        self.save_key = None
+                    self.username = header["client_id"]
                 self.events.put(("packet", (header, payload)))
         except (EOFError, OSError, ProtocolError) as exc:
             if not self.closed.is_set():

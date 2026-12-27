@@ -24,6 +24,7 @@ from PySide6.QtWidgets import QProgressBar
 from client.pdf_cards import send_packet, Card, Cards, size_text, SENDING, DOWNLOADING
 from client.direct import RESERVED, addressed_to, is_peer
 from client.connection import Connection
+from crypto.signatures import verify, verify_history
 from client.signup import SignUpError, sign_up_user
 from server.protocol import MessageType as M
 from server.security import SecurityError
@@ -204,7 +205,11 @@ def network(host, port, user, commands, events, password):
         if password is None:
             conn.send(M.REGISTER, client_id=user)
         else:
-            conn.send(M.LOGIN, username=user, password=password)
+            try:
+                conn.send(M.LOGIN, username=user, password=password)
+            except ValueError as exc:
+                events.put(("login_error", str(exc)))
+                return
             del password
         while True:
             job = commands.get()
@@ -854,6 +859,10 @@ class Client(QStackedWidget):
                 return
             try:
                 payload = decrypt_frame_payload(self.aes_key, h, payload)
+                verify(h, payload)
+            except ValueError as exc:
+                self.show_error(str(exc))
+                return
             except SecurityError:
                 self.show_error("Mesaj çözülemedi.")
                 return
@@ -907,6 +916,11 @@ class Client(QStackedWidget):
             sender, body, chat = m.get("sender"), m.get("body"), m.get("chat")
             if not all(isinstance(x, str) for x in (sender, body, chat)):
                 continue
+            if self.aes_key is not None:
+                try:
+                    verify_history(m, self.me)
+                except (KeyError, ValueError):
+                    continue
             self.seen.add(m.get("id"))
             stamp = history_stamp(m.get("created_at"))
             if m.get("is_group"):
@@ -941,6 +955,8 @@ class Client(QStackedWidget):
                 kind, data = self.events.get_nowait()
             except Empty:
                 return
+            if kind == "login_error":
+                return self.stop(data)
             if kind == "disconnect":
                 return self.stop("Bağlantı kesildi. " + data)
             if kind == "connected":

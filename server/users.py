@@ -115,7 +115,7 @@ class UserRegistry:
         with self._lock:
             return sorted(record["username"] for record in self._users.values())
 
-    def register_user(self, username: Any, password: Any) -> dict[str, str]:
+    def register_user(self, username: Any, password: Any, signing_key=None) -> dict[str, str]:
         clean_user = self.validate_username(username)
         valid_pass = self.validate_password(password)
         key = clean_user.casefold()
@@ -138,6 +138,7 @@ class UserRegistry:
                 "iterations": PBKDF2_ITERATIONS,
                 "peppered": bool(self._pepper),
                 "created_at": created_at,
+                **({"signing_key": signing_key} if signing_key else {}),
             }
             try:
                 self._save()
@@ -146,6 +147,24 @@ class UserRegistry:
                 raise
 
         return {"username": clean_user, "created_at": created_at}
+
+    def bind_signing_key(self, username, key):
+        with self._lock:
+            record = self._users[username.casefold()]
+            if "signing_key" in record:
+                if key != record["signing_key"]:
+                    raise UserRegistrationError("KEY_MISMATCH", "Kayıtlı imza anahtarı uyuşmuyor.")
+                return
+            record["signing_key"] = key
+            try:
+                self._save()
+            except OSError:
+                del record["signing_key"]
+                raise
+
+    def signing_key(self, username):
+        with self._lock:
+            return self._users.get(username.casefold(), {}).get("signing_key")
 
     def authenticate(self, username, password):
         """Başarıda kayıttaki özgün kullanıcı adını döndür."""

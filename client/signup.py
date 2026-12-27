@@ -2,6 +2,8 @@
 
 import getpass
 from server import tls
+from client.signing import client_key
+from crypto.signatures import public_hex
 from typing import Any
 import uuid
 
@@ -35,13 +37,22 @@ def sign_up_user(
     mid = uuid.uuid4().hex
     try:
         with tls.connect(host, port, timeout) as sock:
+            key, save = client_key(sock, username, password)
             sock.sendall(encode_frame({"type": M.REGISTER, "msg_id": mid,
+                                       "signing_key": public_hex(key),
                                        "username": username, "password": password, "confirm": confirm}))
             reply, _ = read_frame(sock)
+    except ValueError as exc:
+        raise SignUpError("KEY_ERROR", str(exc)) from exc
     except (OSError, EOFError, ProtocolError) as exc:
         raise SignUpError("CONNECTION_FAILED", "Güvenli bağlantı kurulamadı. Adresi ve sertifikayı kontrol edin.") from exc
     if reply.get("msg_id") != mid or reply["type"] != M.ACK or reply.get("action") != M.REGISTER:
         raise SignUpError(reply.get("code", "ERROR"), reply.get("detail", "Kayıt onaylanmadı."))
+    if save:
+        try:
+            save()
+        except OSError as exc:
+            raise SignUpError("KEY_ERROR", "İmza anahtarı kaydedilemedi.") from exc
     return reply
 
 
