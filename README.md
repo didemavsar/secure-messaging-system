@@ -6,10 +6,10 @@ Bu proje 1 sunucu ve birden fazla istemciden oluşan bir mesajlaşma ve dosya ak
 
 Desteklenen veri türleri ve özellikler:
 - Klavyeden yazılan metin ve bilgisayardan seçilen PDF dosyası gönderimi
-- Grup oluşturma, gruba kişi ekleme ve grup içi metin/PDF mesajlaşma
+- Grup oluşturma, gruba kişi ekleme, yönetici atama (`SET_ADMIN`) ve grup içi metin/PDF mesajlaşma
 - Sunucuda merkezi SQLite mesaj veritabanı: çevrim dışı kullanıcıya gelen mesajlar saklanır, kullanıcı bağlanınca son mesajlarla birlikte geri getirilir
 - **Güvensiz Mod (`insecure`):** Metin ve PDF dosyaları şifrelenmeden gönderilir; Wireshark üzerinden içerik açıkça okunur.
-- **Güvenli Mod (`secure`):** RSA-2048, Diffie-Hellman (2048-bit), ECC (ECDH) ve Kyber (ML-KEM-768) ile istemci-sunucu arası AES-128 anahtar paylaşımı; sunucu gelen şifreli veriyi çözer, işler/kaydeder ve alıcı istemcinin kendi AES-128 anahtarıyla yeniden şifreleyerek iletir.
+- **Güvenli Mod (`secure`):** TLS bağlantısı, PBKDF2-HMAC-SHA256 parola saklama ile kayıt/giriş (`SIGN_UP`/`LOGIN`), RSA-2048, Diffie-Hellman (2048-bit), ECC (ECDH) ve Kyber (ML-KEM-768) ile istemci-sunucu arası AES-128 oturum anahtarı paylaşımı, manuel **AES-128-GCM** kimlik doğrulamalı şifreleme ve **Ed25519** dijital imza doğrulaması. Sunucu gelen şifreli veriyi çözer, işler/kaydeder ve alıcı istemcinin kendi oturum anahtarıyla yeniden şifreleyerek iletir.
 
 ## Klasör Yapısı
 
@@ -23,20 +23,42 @@ secure-messaging-system/
 │   ├── storage.py
 │   ├── message_store.py
 │   ├── relay_server.py
+│   ├── tls.py
+│   ├── users.py
 │   ├── main.py
 │   └── received_files/
 ├── client/
 │   ├── connection.py
+│   ├── direct.py
+│   ├── file_manager.py
+│   ├── group_chat.py
+│   ├── gui.py
+│   ├── main.py
 │   ├── message_handler.py
-│   └── main.py
+│   ├── pdf_cards.py
+│   ├── signing.py
+│   ├── signup.py
+│   ├── test_file_manager.py
+│   └── test_gui.py
 ├── crypto/
+│   ├── benchmark_kex.py
+│   ├── key_exchange.py
+│   ├── manual_aes.py
+│   └── signatures.py
 ├── wireshark/
 ├── report/
 ├── tests/
-│   ├── test_insecure_server.py
+│   ├── auth_helpers.py
+│   ├── test_auth.py
+│   ├── test_client_kex.py
+│   ├── test_dual_mode.py
 │   ├── test_groups.py
+│   ├── test_insecure_server.py
+│   ├── test_manual_aes.py
 │   ├── test_message_store.py
-│   └── test_secure_server.py
+│   ├── test_secure_server.py
+│   └── test_signup.py
+├── gui_test.py
 ├── requirements.txt
 ├── .gitignore
 └── README.md
@@ -88,6 +110,12 @@ New-NetFirewallRule -DisplayName "SecureMessagingServer-5555" -Direction Inbound
 ```
 
 ### İstemciyi Başlatma (Bilgisayar 2)
+Grafik arayüz (PySide6):
+```bash
+python -m client.gui
+```
+
+Terminal istemcisi:
 ```bash
 python -m client.main
 ```
@@ -95,6 +123,12 @@ python -m client.main
 ### Testleri Çalıştırma
 ```bash
 python -m unittest discover -s tests -v
+python gui_test.py
+```
+
+Anahtar değişimi performans karşılaştırmasını (4 yöntem, 10 ölçüm ortalaması) çalıştırmak için:
+```bash
+python -m crypto.benchmark_kex
 ```
 
 ### Wireshark Filtresi
@@ -110,7 +144,8 @@ Her TCP çerçevesi şu yapıdadır:
 ```
 
 ### Birebir ve Kontrol Mesajları
-- `REGISTER`: `{"type":"REGISTER","client_id":"client1","size":0}`
+- `SIGN_UP` / `LOGIN` / `LOGOUT`: Güvenli modda kullanıcı kaydı, parola doğrulamalı giriş ve oturum kapatma
+- `REGISTER`: Güvensiz demo modunda kayıt (`{"type":"REGISTER","client_id":"client1","size":0}`)
 - `LIST_CLIENTS` / `PING`: Bağlı istemci listesi ve bağlantı kontrolü
 - `TEXT`: Birebir metin mesajı (`target`, gövdede metin)
 - `FILE_START` / `FILE_CHUNK` / `FILE_END` / `PDF`: Birebir PDF dosya aktarımı
@@ -119,6 +154,7 @@ Her TCP çerçevesi şu yapıdadır:
 
 ### Grup Mesajları
 - `CREATE_GROUP`: `{"type":"CREATE_GROUP","group_name":"Proje","size":0}` → Sunucu `group_id` üretir ve oluşturanı üye ekler.
+- `SET_ADMIN`: Grup yöneticisi yetkisi atar veya kaldırır.
 - `ADD_MEMBER`: `{"type":"ADD_MEMBER","group_id":"grp_1","member_id":"ayse","size":0}` → Üyeye `ACK`, gruba/eklenen kişiye `GROUP_NOTIFY` döner.
 - `LIST_GROUPS`: Kullanıcının üyesi olduğu grupları listeler.
 - `GROUP_TEXT`: `group_id` hedefleyerek grup içi metin gönderir.
@@ -135,16 +171,18 @@ Sunucu metin mesajlarını `server/messages.sqlite3` dosyasında tutar (`--db` i
 - Çevrim dışı alıcıya giden `TEXT`/`GROUP_TEXT` için `ACK` içinde `stored_for` listesi döner.
 
 ### Güvenli Mod Anahtar Değişimi ve Şifreleme
+Anahtar değişimi TLS bağlantısı ve `LOGIN` kimlik doğrulaması tamamlandıktan sonra başlar:
+
 1. İstemci → Sunucu: `{"type":"KEY_EXCHANGE_INIT","algorithm":"RSA-2048|DH-2048|ECDH|ML-KEM-768","size":0}`
 2. Sunucu → İstemci: `KEY_EXCHANGE_CHALLENGE` (seçilen yöntemin açık anahtar/değerleri ve `keygen_ms`)
 3. İstemci → Sunucu: `KEY_EXCHANGE_FINISH` (RSA'da `encrypted_key`, DH'da `client_public_y`, ECDH'da `client_public_pem`, Kyber'da `ciphertext`)
 4. Sunucu → İstemci: `ACK` (`action:"KEY_EXCHANGE"`, `keygen_ms`, `exchange_ms`, `packet_bytes`)
-5. Sonraki tüm veri çerçevelerinde başlıkta `"mode":"SECURE"` ve `"iv":"<base64 16-byte IV>"`, gövdede ise AES-128-CBC (PKCS7) şifreli byte dizisi yer alır.
+5. Sonraki tüm veri çerçevelerinde başlıkta `"mode":"SECURE"`, `"nonce":"<base64 12-byte nonce>"` (en yüksek bit yön ayrımı, 95-bit tekrarsız sayaç ve replay koruması) ve `"tag":"<base64 16-byte GCM doğrulama etiketi>"` yer alır. `tag` dışındaki başlık alanları AAD olarak bağlanır ve gövde manuel **AES-128-GCM** ile şifrelenir. Ayrıca mesaj ve PDF bütünlüğü için **Ed25519** dijital imza kullanılır.
 
 ## Görev Dağılımı
 
 | Üye | Görev | Klasör |
 | :--- | :--- | :--- |
-| Didem Avşar | Sunucu tarafı (Güvensiz/Güvenli mod TCP sunucu, grup yönetimi, anahtar değişimi ve yeniden şifreleme) | `server/` |
-| Derya Yolcu | İstemci tarafı (`client1`, `client2` arayüzü ve sunucu iletişimi) | `client/` |
-| Elif Öztürk (@elifneva) | Kripto modülleri (Manuel AES, karşılaştırmalı ölçümler), Wireshark ve rapor | `crypto/`, `wireshark/`, `report/` |
+| Didem Avşar | TCP sunucusu, grup yönetimi, sunucuda anahtar değişimi, SQLite mesaj geçmişi ve tek portta çift mod | `server/` |
+| Derya Yolcu | İstemci, PySide6 grafik arayüz, PDF aktarımı, TLS, manuel AES-128-GCM, Ed25519 dijital imza ve performans kayıtları | `client/`, `server/`, `crypto/` |
+| Elif Öztürk (@elifneva) | Manuel AES-128 çekirdeği, anahtar değişimi (istemci + karşılaştırma aracı), üyelik/parola saklama, Wireshark analizi ve rapor | `crypto/`, `server/users.py`, `wireshark/`, `report/` |
