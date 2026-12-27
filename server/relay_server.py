@@ -53,9 +53,17 @@ def _file_context(header, is_group):
             header.get("target"), header.get("group_id"))
 
 
+# TLS el sıkışması 0x16 ile başlar. Protokol başlığı JSON olduğu için "{" ile başlar.
+TLS_HANDSHAKE = 0x16
+
+
 class RelayServer:
-    def __init__(self, config: ServerConfig | None = None) -> None:
+    def __init__(self, config: ServerConfig | None = None, demo: "RelayServer | None" = None) -> None:
+        """demo verilirse aynı portta TLS'siz bağlantılar bu güvensiz sunucuya devredilir."""
         self.config = config or ServerConfig()
+        self.demo = demo
+        if demo is not None and (not self.is_secure or demo.is_secure):
+            raise ValueError("Demo yalnız güvenli sunucuya güvensiz sunucu olarak eklenebilir.")
         self.storage = FileStorageManager(self.config.received_dir)
         users_path = self.config.users_file or (self.config.received_dir.parent / "users.json")
         self.users = UserRegistry(users_path if self.is_secure else None)
@@ -80,6 +88,8 @@ class RelayServer:
 
     @property
     def mode_label(self) -> str:
+        if self.demo is not None:
+            return "GÜVENLİ + GÜVENSİZ DEMO"
         return "GÜVENLİ MOD" if self.is_secure else "GÜVENSİZ MOD"
 
     @property
@@ -161,6 +171,8 @@ class RelayServer:
                 pass
 
         self.messages.close()
+        if self.demo is not None:
+            self.demo.stop()
 
     def connected_client_ids(self) -> list[str]:
         with self._clients_lock:
@@ -343,6 +355,18 @@ class RelayServer:
 
     def _handle_client(self, client_sock: socket.socket, addr: tuple[str, int]) -> None:
         client_sock.settimeout(15)
+        if self.demo is not None:
+            # Modu istemci seçer: TLS ile gelen güvenli, düz gelen demo oturumudur.
+            try:
+                first = client_sock.recv(1, socket.MSG_PEEK)
+            except OSError:
+                first = b""
+            if not first:
+                client_sock.close()
+                return
+            if first[0] != TLS_HANDSHAKE:
+                self.demo._handle_client(client_sock, addr)
+                return
         if self._tls:
             try:
                 client_sock = self._tls.wrap_socket(client_sock, server_side=True)
